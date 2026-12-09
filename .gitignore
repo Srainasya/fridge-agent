@@ -8,6 +8,7 @@ __pycache__/
 *.sqlite3
 *.sqlite-*
 *.sqlite3-*
+data/.recipes-*.tmp
 instance/
 .files/
 .chainlit/

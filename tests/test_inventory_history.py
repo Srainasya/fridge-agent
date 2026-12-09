@@ -104,6 +104,68 @@ class InventoryHistoryTests(unittest.TestCase):
         self.kitchen.undo_inventory(edit["id"], action_id="restore-earlier-edit")
         self.assertEqual(self.lot()["quantity"], 600)
 
+    def test_cooking_undo_waits_for_later_quantity_recount(self):
+        meal = self.cook()
+        edit = self.kitchen.update_lot(self.lot()["id"], {**self.row, "quantity": 450}, action_id="weighed-again")
+        with self.assertRaisesRegex(KitchenError, "較新的庫存修改"):
+            self.kitchen.undo_cook(meal["id"], action_id="blocked-undo")
+        self.assertEqual(self.lot()["quantity"], 450)
+        self.kitchen.undo_inventory(edit["id"], action_id="undo-recount")
+        self.kitchen.undo_cook(meal["id"], action_id="undo-meal")
+        self.assertEqual(self.lot()["quantity"], 600)
+
+    def test_undo_cooks_on_same_lot_in_either_order(self):
+        first = self.cook("cook-first")
+        second = self.cook("cook-second")
+        self.kitchen.undo_cook(first["id"], action_id="undo-first")
+        self.assertEqual(self.lot()["quantity"], 300)
+        self.kitchen.undo_cook(second["id"], action_id="undo-second")
+        self.assertEqual(self.lot()["quantity"], 600)
+
+    def test_edit_cannot_be_undone_while_a_later_matching_state_is_still_active(self):
+        lot_id = self.lot()["id"]
+        for action_id, quantity in (("edit-first", 500), ("edit-second", 400), ("edit-third", 500)):
+            self.kitchen.update_lot(lot_id, {**self.row, "quantity": quantity}, action_id=action_id)
+        with self.assertRaisesRegex(KitchenError, "後續變動"):
+            self.kitchen.undo_inventory("edit-first", action_id="blocked-older-edit")
+        self.assertEqual(self.lot()["quantity"], 500)
+        for action_id in ("edit-third", "edit-second", "edit-first"):
+            self.kitchen.undo_inventory(action_id, action_id=f"undo-{action_id}")
+        self.assertEqual(self.lot()["quantity"], 600)
+
+    def test_import_undo_is_atomic_and_only_archives_linked_lots(self):
+        original_lot_id = self.lot()["id"]
+        rows = [{**self.row, "quantity": 400}, {"name": "雞蛋", "quantity": 8, "unit": "顆"}]
+        with patch("kitchen.timestamp", return_value="2026-12-02T10:00:00+08:00"):
+            entry = self.kitchen.add(rows, action_id="import-1", fingerprint="a" * 64)
+            self.assertTrue(entry["can_undo_import"])
+            meal = self.kitchen.cook("simple-egg", {}, action_id="cook-imported", today=self.today)
+            with self.assertRaisesRegex(KitchenError, "後續烹煮"):
+                self.kitchen.undo_import(entry["id"], action_id="undo-import")
+            self.assertEqual({row["id"] for row in self.kitchen.snapshot()}, {original_lot_id, *entry["lot_ids"]})
+            self.kitchen.undo_cook(meal["id"], action_id="undo-imported-meal")
+            undone = self.kitchen.undo_import(entry["id"], action_id="undo-import")
+        self.assertEqual(undone["target"], entry["id"])
+        self.assertEqual([row["id"] for row in self.kitchen.snapshot()], [original_lot_id])
+        self.assertTrue(self.kitchen.undo_import(entry["id"], action_id="undo-import")["replayed"])
+        with self.assertRaisesRegex(KitchenError, "重新匯入"):
+            self.kitchen.add(rows, action_id="import-1", fingerprint="a" * 64)
+        self.kitchen.add(rows, action_id="import-again", fingerprint="a" * 64)
+        calendar = self.kitchen.calendar("2026-12", "2026-12-02")
+        imported = next(event for event in calendar["events"] if event["id"] == entry["id"])
+        self.assertTrue(imported["undone"])
+        self.assertIn("undo_import", {event["kind"] for event in calendar["events"]})
+        self.assertEqual(calendar["days"][1]["undo_count"], 2)
+
+    def test_legacy_receipt_without_lot_links_cannot_archive_stock(self):
+        entry = self.kitchen.add([self.row], action_id="legacy-receipt", fingerprint="b" * 64)
+        with self.kitchen.connect(write=True) as conn:
+            conn.execute("UPDATE journal SET detail=json_remove(detail, '$.lot_ids', '$.can_undo_import') WHERE id=?",
+                         (entry["id"],))
+        with self.assertRaisesRegex(KitchenError, "舊匯入沒有對應批次"):
+            self.kitchen.undo_import(entry["id"], action_id="undo-legacy-receipt")
+        self.assertEqual(len(self.kitchen.snapshot()), 2)
+
     def test_calendar_has_complete_history_and_taipei_day_boundaries(self):
         with self.kitchen.connect(write=True) as connection:
             connection.execute("UPDATE journal SET time='2026-11-30T16:30:00+00:00'")

@@ -7,7 +7,7 @@ from unittest.mock import patch
 from urllib.error import URLError
 
 import recipe_api
-from kitchen import DATA, Kitchen, KitchenError, demo_receipt, normalize_row, rows_from_csv, shopping_csv
+from kitchen import DATA, Kitchen, KitchenError, demo_receipt, normalize_row, receipt_hash, rows_from_csv, shopping_csv
 from talk import recognize_options
 from web_demo import preview_bytes
 
@@ -38,11 +38,14 @@ class FridgeTests(unittest.TestCase):
         ])
 
     def test_preview_is_read_only_and_import_changes_menu(self):
-        preview = preview_bytes("demo_receipt.png", (DATA / "demo_receipt.png").read_bytes())
+        image = (DATA / "demo_receipt.png").read_bytes()
+        with patch("receipt_flow.recognize_photo", return_value=demo_receipt()["rows"]) as recognize:
+            preview = preview_bytes("demo_receipt.png", image)
+        recognize.assert_awaited_once_with(image, "image/png")
         self.assertEqual(self.total_tofu(), 120)
         self.assertEqual(len(preview["rows"]), 2)
-        self.assertEqual(preview["fingerprint"], demo_receipt()["fingerprint"])
-        self.add_sample()
+        self.assertEqual(preview["fingerprint"], receipt_hash(image))
+        self.fridge.add(preview["rows"], action_id="receipt-1", fingerprint=preview["fingerprint"])
         self.assertEqual(self.total_tofu(), 420)
         self.assertEqual(self.fridge.plan(self.options, self.day)["matched"][0]["id"], "tomato-tofu")
 
@@ -96,6 +99,32 @@ class FridgeTests(unittest.TestCase):
         self.assertEqual(menu["needed"][0]["quantity"], 450)
         candidates = self.fridge.plan({**new, "max_buy": 2, "focus": ""}, self.day)["matched"]
         self.assertFalse(any(item["name"] == "雞蛋" for recipe in candidates for item in recipe["needed"]))
+
+    def test_exact_family_recipe_has_its_own_quantities_and_no_alternatives(self):
+        selection = {**self.options, "focus": "牛肉", "recipe_id": "tomato-tofu", "servings": 3}
+        plan = self.fridge.plan(selection, self.day)
+        self.assertEqual(plan["options"]["recipe_id"], "tomato-tofu")
+        self.assertEqual(plan["options"]["focus"], "")
+        self.assertEqual(plan["matched"], [])
+        self.assertEqual(plan["alternatives"], [])
+        self.assertFalse(plan["needs_discovery"])
+        self.assertEqual(plan["closest"]["id"], "tomato-tofu")
+        self.assertEqual(plan["closest"]["needed"][0]["quantity"], 450)
+        self.add_sample()
+        ready = self.fridge.plan({**selection, "servings": 2}, self.day)
+        self.assertEqual([recipe["id"] for recipe in ready["matched"]], ["tomato-tofu"])
+
+    def test_exact_family_recipe_is_checked_against_exclusions_and_whitelist(self):
+        plan = self.fridge.plan({**self.options, "recipe_id": "tomato-eggs"}, self.day)
+        self.assertEqual(plan["matched"], [])
+        self.assertIsNone(plan["closest"])
+        self.assertEqual(plan["alternatives"], [])
+        self.assertIn("雞蛋", plan["message"])
+        with self.assertRaisesRegex(KitchenError, "家庭食譜本"):
+            self.fridge.plan({**self.options, "recipe_id": "simple-egg"}, self.day)
+        with self.assertRaisesRegex(KitchenError, "這次選定"):
+            self.fridge.cook("scallion-tofu", {**self.options, "recipe_id": "tomato-tofu"},
+                             action_id="cook-wrong-selected-recipe", today=self.day)
 
     def test_normalize_csv_and_excel_output(self):
         rows = rows_from_csv("食材,數量,單位\n板豆腐,0.3,kg\n".encode("utf-8-sig"))

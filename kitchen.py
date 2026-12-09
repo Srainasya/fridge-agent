@@ -19,15 +19,29 @@ from simple_meals import SIMPLE_RECIPES
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
-RECIPES = json.loads((DATA / "recipes.json").read_text(encoding="utf-8"))
+RECIPE_FILE = DATA / "recipes.json"
 INGREDIENTS = json.loads((DATA / "ingredients.json").read_text(encoding="utf-8"))
 LOCATIONS = ("冷藏", "冷凍", "常溫")
 SCALE = 1000
 TAIPEI = timezone(timedelta(hours=8), "Asia/Taipei")
+SEASONINGS = frozenset({"醬油", "食用油", "青蔥", "蒜頭", "鹽", "胡椒", "糖"})
 
 
 class KitchenError(ValueError):
     """An action that the user can correct."""
+
+
+def family_recipes() -> list[dict]:
+    return json.loads(RECIPE_FILE.read_text(encoding="utf-8"))
+
+
+# Keep the original import available to callers that need a startup snapshot.
+RECIPES = family_recipes()
+
+
+def recipe_units(recipe: dict) -> dict:
+    units = recipe.get("units", {})
+    return {name: units.get(name) or INGREDIENTS[name]["unit"] for name in recipe["ingredients"]}
 
 
 def clean(value: object) -> str:
@@ -295,7 +309,21 @@ class Kitchen:
             return None
         if event["kind"] != kind:
             raise KitchenError("此操作代碼已使用，請重新開啟操作。")
+        if kind == "add" and event["undone"]:
+            raise KitchenError("這筆匯入已撤銷，請重新匯入後再確認。")
         return {"id": action_id, "replayed": True, **json.loads(event["detail"])}
+
+    @staticmethod
+    def _has_later_stock_change(connection, lot_id: int, after: int, *, include_cooks: bool) -> bool:
+        if connection.execute(
+            "SELECT 1 FROM journal WHERE rowid>? AND undone=0 AND kind IN ('edit','delete') "
+            "AND json_extract(detail, '$.lot_id')=? LIMIT 1", (after, lot_id),
+        ).fetchone():
+            return True
+        return include_cooks and connection.execute(
+            "SELECT 1 FROM journal JOIN used_lots ON used_lots.event=journal.id "
+            "WHERE journal.rowid>? AND journal.undone=0 AND used_lots.lot=? LIMIT 1", (after, lot_id),
+        ).fetchone() is not None
 
     def add(self, rows: list[dict], *, action_id: str, fingerprint: str | None = None) -> dict:
         if not isinstance(rows, list) or not 1 <= len(rows) <= 25:
@@ -309,15 +337,46 @@ class Kitchen:
             if fingerprint and conn.execute("SELECT 1 FROM journal WHERE fingerprint=?",
                                             (fingerprint,)).fetchone():
                 raise KitchenError("這張收據或清單已入庫。請檢查最近的庫存紀錄。")
-            conn.executemany(
-                "INSERT INTO lots(name,quantity,unit,expiry,location,source) VALUES(?,?,?,?,?,?)",
-                [(row["name"], row["units"], row["unit"], row["expiry"], row["location"],
-                  "收據匯入" if fingerprint else "手動登記") for row in parsed],
-            )
+            lot_ids = []
+            for row in parsed:
+                cursor = conn.execute(
+                    "INSERT INTO lots(name,quantity,unit,expiry,location,source) VALUES(?,?,?,?,?,?)",
+                    (row["name"], row["units"], row["unit"], row["expiry"], row["location"],
+                     "收據匯入" if fingerprint else "手動登記"),
+                )
+                lot_ids.append(cursor.lastrowid)
             detail = {"title": "入庫 " + "、".join(row["name"] for row in parsed),
                       "items": [{"name": row["name"], "quantity": public_amount(row["units"]),
                                  "unit": row["unit"]} for row in parsed]}
+            if fingerprint:
+                detail.update(can_undo_import=True, lot_ids=lot_ids)
             self._save_event(conn, action_id, "add", detail, fingerprint)
+        return {"id": action_id, **detail}
+
+    def undo_import(self, event_id: str, *, action_id: str) -> dict:
+        with self.connect(write=True) as conn:
+            if existing := self._existing(conn, action_id, "undo_import"):
+                return existing
+            event = conn.execute("SELECT rowid AS sequence, * FROM journal WHERE id=? AND kind='add'",
+                                 (event_id,)).fetchone()
+            if not event or event["undone"] or not event["fingerprint"]:
+                raise KitchenError("這筆匯入已撤銷或不存在。")
+            original = json.loads(event["detail"])
+            lot_ids = original.get("lot_ids")
+            if not original.get("can_undo_import") or not lot_ids:
+                raise KitchenError("這筆舊匯入沒有對應批次，請個別調整庫存。")
+            for lot_id in lot_ids:
+                row = conn.execute("SELECT archived,quantity FROM lots WHERE id=?", (lot_id,)).fetchone()
+                if (not row or row["archived"] or not row["quantity"] or self._has_later_stock_change(
+                        conn, lot_id, event["sequence"], include_cooks=True)):
+                    raise KitchenError("這批匯入已有後續烹煮或庫存修改，請先復原那些操作，再撤銷匯入。")
+            conn.executemany("UPDATE lots SET archived=1,revision=revision+1 WHERE id=?",
+                             [(lot_id,) for lot_id in lot_ids])
+            # Release the duplicate-import key so the corrected file can be imported again.
+            conn.execute("UPDATE journal SET undone=1,fingerprint=NULL WHERE id=?", (event_id,))
+            detail = {"title": "撤銷「" + original["title"] + "」", "target": event_id,
+                      "items": original["items"]}
+            self._save_event(conn, action_id, "undo_import", detail)
         return {"id": action_id, **detail}
 
     def update_lot(self, lot_id, row: dict, *, action_id: str,
@@ -360,7 +419,7 @@ class Kitchen:
         with self.connect(write=True) as conn:
             if existing := self._existing(conn, action_id, "restore"):
                 return existing
-            event = conn.execute("SELECT * FROM journal WHERE id=? AND kind IN ('edit','delete')",
+            event = conn.execute("SELECT rowid AS sequence, * FROM journal WHERE id=? AND kind IN ('edit','delete')",
                                  (event_id,)).fetchone()
             if event is None or event["undone"]:
                 raise KitchenError("這筆庫存操作已復原或不存在。")
@@ -368,10 +427,9 @@ class Kitchen:
             before, after = original["before"], original["after"]
             row = conn.execute("SELECT * FROM lots WHERE id=?", (original["lot_id"],)).fetchone()
             current = self._public_lot(row) if row else {}
-            # A later operation may have been undone already. Compare its actual
-            # state, not only a version counter, so nested undo remains possible.
             fields = ("name", "quantity", "unit", "expiry", "location", "archived")
-            if not row or any(current.get(key) != after.get(key) for key in fields):
+            if (not row or any(current.get(key) != after.get(key) for key in fields)
+                    or self._has_later_stock_change(conn, original["lot_id"], event["sequence"], include_cooks=True)):
                 raise KitchenError("這筆庫存已有後續變動，請先復原較新的操作，再復原這一筆。")
             restored_units = int(Decimal(str(before["quantity"])) * SCALE)
             conn.execute(
@@ -389,6 +447,32 @@ class Kitchen:
             self._save_event(conn, action_id, "restore", detail)
         return {"id": action_id, **detail}
 
+    @staticmethod
+    def _calendar_dinner(recipe_id: str, recipes: list[dict]) -> dict | None:
+        recipe = next((recipe for recipe in recipes if recipe["id"] == recipe_id), None)
+        return {"recipe_id": recipe_id, "name": recipe["name"]} if recipe else None
+
+    def set_calendar_dinner(self, day: str, recipe_id: str) -> dict:
+        try:
+            selected = date.fromisoformat(day)
+            if day != selected.isoformat():
+                raise ValueError
+        except (TypeError, ValueError) as error:
+            raise KitchenError("請選擇有效的晚餐日期。") from error
+        if selected < today_local():
+            raise KitchenError("請選擇今天或之後的日期來安排晚餐。")
+        dinner = self._calendar_dinner(recipe_id, family_recipes()) if recipe_id else None
+        if recipe_id != "" and dinner is None:
+            raise KitchenError("請從家庭食譜本選擇食譜。")
+        key = f"calendar_dinner:{day}"
+        with self.connect(write=True) as conn:
+            if dinner is None:
+                conn.execute("DELETE FROM kitchen_meta WHERE key=?", (key,))
+            else:
+                conn.execute("INSERT INTO kitchen_meta VALUES (?, ?) "
+                             "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, recipe_id))
+        return {"date": day, "planned_dinner": dinner}
+
     def calendar(self, month: str | None = None, day: str | None = None) -> dict:
         today = today_local()
         month = clean(month) or today.strftime("%Y-%m")
@@ -402,18 +486,46 @@ class Kitchen:
                 raise ValueError
         except (ValueError, TypeError, OverflowError) as error:
             raise KitchenError("請選擇有效月份及該月份中的日期。") from error
+        selected_day = selected.isoformat()
         counters = {}
         for offset in range((next_month - first).days):
             value = (first + timedelta(days=offset)).isoformat()
             counters[value] = {"date": value, "add_count": 0, "cook_count": 0,
-                               "edit_count": 0, "delete_count": 0, "undo_count": 0}
+                               "edit_count": 0, "delete_count": 0, "undo_count": 0,
+                               "dinner_count": 0, "expiry_count": 0}
         with self.connect() as conn:
             rows = [dict(row) for row in conn.execute(
                 "SELECT id,kind,detail,time,undone FROM journal ORDER BY rowid DESC"
             )]
+            dinners = conn.execute(
+                "SELECT key, value FROM kitchen_meta WHERE key >= ? AND key < ?",
+                (f"calendar_dinner:{first}", f"calendar_dinner:{next_month}"),
+            ).fetchall()
+            expiring = conn.execute(
+                "SELECT name, quantity, unit, location, expiry FROM lots "
+                "WHERE quantity > 0 AND archived=0 AND expiry >= ? AND expiry < ? "
+                "ORDER BY expiry, name, id",
+                (first.isoformat(), next_month.isoformat()),
+            ).fetchall()
+        planned_dinner = None
+        recipes = family_recipes() if dinners else []
+        for row in dinners:
+            value = row["key"].removeprefix("calendar_dinner:")
+            if value in counters and (dinner := self._calendar_dinner(row["value"], recipes)):
+                counters[value]["dinner_count"] = 1
+                if value == selected_day:
+                    planned_dinner = dinner
+        expiring_lots = []
+        for lot in expiring:
+            expiry = lot["expiry"]
+            if expiry in counters:
+                counters[expiry]["expiry_count"] += 1
+                if expiry == selected_day:
+                    expiring_lots.append(self._public_lot(dict(lot)))
         events = []
         count_keys = {"add": "add_count", "cook": "cook_count", "edit": "edit_count",
-                      "delete": "delete_count", "undo": "undo_count", "restore": "undo_count"}
+                      "delete": "delete_count", "undo": "undo_count", "restore": "undo_count",
+                      "undo_import": "undo_count"}
         for row in rows:
             try:
                 event_time = datetime.fromisoformat(row["time"])
@@ -428,12 +540,13 @@ class Kitchen:
             key = count_keys.get(row["kind"])
             if key:
                 counters[value][key] += 1
-            if value == selected.isoformat():
+            if value == selected_day:
                 events.append({**row, "detail": json.loads(row["detail"]), "date": value,
                                "time": event_time.isoformat(timespec="seconds")})
         events.sort(key=lambda event: event["time"], reverse=True)
-        return {"month": month, "selected_date": selected.isoformat(),
-                "days": list(counters.values()), "events": events, "timezone": "Asia/Taipei"}
+        return {"month": month, "selected_date": selected_day, "planned_dinner": planned_dinner,
+                "expiring_lots": expiring_lots, "days": list(counters.values()),
+                "events": events, "timezone": "Asia/Taipei"}
 
     def save_excludes(self, values: list[str]) -> list[str]:
         exclusions = parse_excludes(values)
@@ -446,7 +559,7 @@ class Kitchen:
     def plan(self, request: dict, today: date | None = None) -> dict:
         today = today or today_local()
         options = plan_options(request)
-        return plan_menus(self.snapshot(), options, today, RECIPES)
+        return plan_menus(self.snapshot(), options, today, family_recipes())
 
     def cook(self, recipe_id: str, request: dict, *, action_id: str,
              today: date | None = None) -> dict:
@@ -455,6 +568,8 @@ class Kitchen:
         recipe = next((item for item in fallback_catalog() if item["id"] == recipe_id), None)
         if not recipe:
             raise KitchenError("請從最新的晚餐規劃選擇一道菜。")
+        if options.get("recipe_id", recipe_id) != recipe_id:
+            raise KitchenError("請確認要扣除食材的是這次選定的家傳食譜。")
         if set(recipe["ingredients"]).intersection(options["excludes"]):
             raise KitchenError("這道菜有你排除的食材，請重新找晚餐。")
         with self.connect(write=True) as conn:
@@ -479,7 +594,7 @@ class Kitchen:
         with self.connect(write=True) as conn:
             if existing := self._existing(conn, action_id, "undo"):
                 return existing
-            event = conn.execute("SELECT * FROM journal WHERE id=? AND kind='cook'",
+            event = conn.execute("SELECT rowid AS sequence, * FROM journal WHERE id=? AND kind='cook'",
                                  (event_id,)).fetchone()
             if not event or event["undone"]:
                 raise KitchenError("這筆烹煮紀錄已撤銷或不存在。")
@@ -493,6 +608,8 @@ class Kitchen:
                 if lot is None or lot["archived"] or not expected or (
                         lot["name"] != expected["name"] or lot["unit"] != expected["unit"]):
                     raise KitchenError("烹煮使用的批次已移除或修改名稱／單位，請先復原該庫存操作，再撤銷烹煮。")
+                if self._has_later_stock_change(conn, used["lot"], event["sequence"], include_cooks=False):
+                    raise KitchenError("烹煮使用的批次有較新的庫存修改，請先復原該操作，再撤銷烹煮。")
             conn.executemany("UPDATE lots SET quantity=quantity+?,revision=revision+1 WHERE id=?",
                              [(row["quantity"], row["lot"]) for row in restored])
             conn.execute("UPDATE journal SET undone=1 WHERE id=?", (event_id,))
@@ -520,20 +637,33 @@ def plan_options(request: dict) -> dict:
     if not 1 <= servings <= 8 or not 0 <= max_buy <= 5:
         raise KitchenError("人數請選 1–8 人，補買種數請選 0–5 種。")
     focus = clean(request.get("focus"))
-    return {"servings": servings, "max_buy": max_buy,
-            "excludes": parse_excludes(request.get("excludes", [])),
-            "focus": ingredient(focus) if focus else ""}
+    options = {"servings": servings, "max_buy": max_buy,
+               "excludes": parse_excludes(request.get("excludes", [])),
+               "focus": ""}
+    recipe_id = request.get("recipe_id")
+    if recipe_id not in (None, ""):
+        if not isinstance(recipe_id, str) or not any(recipe["id"] == recipe_id for recipe in family_recipes()):
+            raise KitchenError("請從家庭食譜本選擇食譜。")
+        options["recipe_id"] = recipe_id
+    elif focus:
+        options["focus"] = ingredient(focus)
+    return options
+
+
+def usable_lots(lots: list[dict], today: str) -> list[dict]:
+    return [lot for lot in lots if not lot.get("archived") and lot["quantity"] > 0
+            and (not lot["expiry"] or lot["expiry"] >= today)]
 
 
 def match_recipe(recipe: dict, lots: list[dict], servings: int, today: date) -> dict:
-    needed, missing, allocated, urgent = [], [], [], set()
+    needed, missing, allocated, stock_used, urgent = [], [], [], [], set()
     deadline = (today + timedelta(days=3)).isoformat()
-    active = [lot for lot in lots if not lot.get("archived") and
-              (not lot["expiry"] or lot["expiry"] >= today.isoformat())]
+    active = usable_lots(lots, today.isoformat())
     active.sort(key=lambda lot: (lot["expiry"] is None, lot["expiry"] or "", lot["id"]))
     for name, quantity in recipe["ingredients"].items():
         unit = recipe.get("units", {}).get(name) or INGREDIENTS[name]["unit"]
-        required = amount(Decimal(quantity) * servings / recipe["servings"])
+        scaled = Decimal(str(quantity)) * servings * SCALE / recipe["servings"]
+        required = max(1, int(scaled.quantize(Decimal(1), rounding=ROUND_HALF_UP)))
         needed.append({"name": name, "quantity": public_amount(required), "unit": unit})
         lack = required
         for lot in active:
@@ -549,9 +679,11 @@ def match_recipe(recipe: dict, lots: list[dict], servings: int, today: date) -> 
                 urgent.add(name)
         if lack:
             missing.append({"name": name, "quantity": public_amount(lack), "unit": unit})
+        if lack < required:
+            stock_used.append({"name": name, "quantity": public_amount(required - lack), "unit": unit})
     return {"id": recipe["id"], "name": recipe["name"], "minutes": recipe["minutes"],
             "servings": servings, "steps": recipe["steps"], "needed": needed,
-            "missing": missing, "allocated": allocated, "urgent": sorted(urgent),
+            "missing": missing, "allocated": allocated, "stock_used": stock_used, "urgent": sorted(urgent),
             "source": recipe.get("source", "我家的私房菜"), "note": recipe.get("note", ""),
             "family_note": recipe.get("family_note", "")}
 
@@ -560,32 +692,47 @@ def fallback_catalog(selected: str = "") -> list[dict]:
     """Return reproducible, quantified recipes; never invent unknown-food methods."""
     selected = ingredient(selected) if selected else ""
     return [{**recipe, "source": recipe.get("source", "我家的私房菜"),
-             "units": {name: recipe.get("units", {}).get(name) or INGREDIENTS[name]["unit"]
-                       for name in recipe["ingredients"]}}
-            for recipe in [*RECIPES, *SIMPLE_RECIPES]
+             "units": recipe_units(recipe)}
+            for recipe in [*family_recipes(), *SIMPLE_RECIPES]
             if not selected or selected in recipe["ingredients"]]
 
 
 def plan_menus(lots: list[dict], options: dict, today: date, recipes: list[dict]) -> dict:
     excluded = set(options["excludes"])
+    recipe_id = options.get("recipe_id")
+    selected = next((recipe for recipe in recipes if recipe["id"] == recipe_id), None) if recipe_id else None
+    if recipe_id and selected is None:
+        raise KitchenError("找不到這道家庭食譜，請重新開啟食譜本選擇。")
+
+    def priority(menu: dict) -> tuple:
+        used = {item["name"]: item["quantity"] for item in menu["stock_used"] if item["name"] not in SEASONINGS}
+        main = [item for item in menu["needed"] if item["name"] not in SEASONINGS]
+        covered = sum(used.get(item["name"], 0) == item["quantity"] for item in main)
+        coverage = sum(used.get(item["name"], 0) / item["quantity"] for item in main) / max(1, len(main))
+        return len(menu["missing"]), -coverage, -covered, -len(menu["urgent"]), menu["minutes"], menu["id"]
+
     def rank(catalog):
         menus = [
-        match_recipe(recipe, lots, options["servings"], today)
-        for recipe in catalog
-        if not excluded.intersection(recipe["ingredients"])
-        and (not options["focus"] or options["focus"] in recipe["ingredients"])
+            match_recipe(recipe, lots, options["servings"], today)
+            for recipe in catalog
+            if not excluded.intersection(recipe["ingredients"])
+            and (selected or not options["focus"] or options["focus"] in recipe["ingredients"])
         ]
-        menus.sort(key=lambda menu: (len(menu["missing"]), -len(menu["urgent"]),
-                                    menu["minutes"], menu["id"]))
+        if not selected and not options["focus"]:
+            menus = [menu for menu in menus if any(item["name"] not in SEASONINGS for item in menu["stock_used"])]
+        menus.sort(key=priority)
         return menus
 
-    ranked = rank(recipes)
-    needs_discovery = bool(options["focus"] and options["focus"] not in excluded and not ranked)
+    ranked = rank([selected] if selected else recipes)
     # Preserve the familiar recipes when one is already ready to cook. Otherwise
     # try quantified simple dishes instead of stopping at an empty catalogue.
-    if not any(not menu["missing"] for menu in ranked):
+    if not selected and not any(not menu["missing"] for menu in ranked):
         ids = {recipe["id"] for recipe in recipes}
         ranked = rank([*recipes, *(recipe for recipe in SIMPLE_RECIPES if recipe["id"] not in ids)])
+    focus = options["focus"]
+    has_stock = any(lot["name"] not in (excluded | SEASONINGS) for lot in usable_lots(lots, today.isoformat()))
+    needs_discovery = bool(not selected and focus not in excluded and (focus or has_stock)
+                           and not any(not menu["missing"] for menu in ranked))
     matches = [menu for menu in ranked if len(menu["missing"]) <= options["max_buy"]][:5]
     closest = ranked[0] if ranked else None
     message = ""
@@ -595,6 +742,9 @@ def plan_menus(lots: list[dict], options: dict, today: date, recipes: list[dict]
     if not matches and closest:
         lacks = "、".join(f"{row['name']} {row['quantity']:g} {row['unit']}" for row in closest["missing"])
         message = f"目前無法在補買 {options['max_buy']} 種的限制內備齊 {options['servings']} 人份。可參考「{closest['name']}」，仍需補買：{lacks}。"
+    elif selected and not ranked:
+        allergens = "、".join(name for name in selected["ingredients"] if name in excluded)
+        message = f"「{selected['name']}」含有你排除的食材（{allergens}）。請選其他家傳食譜。"
     elif not ranked:
         if options["focus"] in excluded:
             message = f"「{options['focus']}」同時被指定使用與排除。請先調整其中一項條件。"
@@ -608,7 +758,8 @@ def plan_menus(lots: list[dict], options: dict, today: date, recipes: list[dict]
             alternatives = (alternative_plan["matched"] or
                             ([alternative_plan["closest"]] if alternative_plan["closest"] else []))[:3]
         if not options["focus"]:
-            message = "目前排除條件涵蓋所有已知做法。請保留至少一種能使用的食材，再規劃料理。"
+            message = ("家庭食譜和隨手菜目前沒有用得上庫存主要食材的做法。" if has_stock
+                       else "目前還沒有可用的主要食材。可先登記食材，再規劃晚餐。")
     return {"options": options, "matched": matches, "closest": closest,
             "message": message, "alternatives": alternatives, "needs_discovery": needs_discovery,
             "today": today.isoformat()}

@@ -1,4 +1,4 @@
-"""Shared conversation rules for the local and Chainlit demonstrations."""
+"""Conversation rules for the dinner planner."""
 from __future__ import annotations
 
 import re
@@ -6,28 +6,64 @@ import re
 from kitchen import ALIASES, Kitchen, KitchenError, clean, parse_excludes
 
 NUMBERS = {**{str(n): n for n in range(10)}, **dict(zip("零一二三四五六七八九", range(10))), "兩": 2}
-NUMBER = r"[0-9零一二三四五六七八九兩]"
+NUMBER = r"(?:[-+]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|[零一二三四五六七八九兩十百千]+|半)"
+
+
+def conversation_turns(history: object) -> list[dict]:
+    if not isinstance(history, list):
+        return []
+    return [{"role": turn["role"], "text": turn["text"].strip()[:1600]}
+            for turn in history[-32:] if isinstance(turn, dict) and turn.get("role") in ("user", "assistant")
+            and isinstance(turn.get("text"), str) and turn["text"].strip()]
+
+
+def _count(value: str, minimum: int, maximum: int, error: str) -> int:
+    if value in NUMBERS:
+        number = NUMBERS[value]
+    elif value.isascii():
+        try:
+            number = int(value.replace(",", ""))
+        except ValueError as exc:
+            raise KitchenError(error) from exc
+    elif value.count("十") == 1:
+        tens, ones = value.split("十")
+        number = NUMBERS.get(tens or "一", maximum + 1) * 10 + NUMBERS.get(ones or "零", maximum + 1)
+    else:
+        raise KitchenError(error)
+    if not minimum <= number <= maximum:
+        raise KitchenError(error)
+    return number
 
 
 def recognize_options(message: str, previous: dict | None = None) -> dict:
     options = {"servings": 2, "max_buy": 1, "excludes": [], "focus": "", **(previous or {})}
     message = clean(message)
-    count = re.search(rf"({NUMBER})\s*(?:個?人|份|位)(?:份)?", message)
+    count = re.search(rf"(?<![0-9.零一二三四五六七八九兩十百千])({NUMBER})\s*(?:個?人|份|位)(?:份)?", message)
     shopping = re.search(rf"(?:最多(?:再)?買|最多補(?:買)?|只(?:想|能)?買|補買|補)\s*({NUMBER})\s*(?:樣|種|項)", message)
     if count:
-        options["servings"] = NUMBERS[count[1]]
+        options["servings"] = _count(count[1], 1, 8, "人數請選 1–8 人，並以整數表示（例如：兩人份）。")
     if shopping:
-        options["max_buy"] = NUMBERS[shopping[1]]
-    if re.search(r"(?:不想買|不用買|不要買|不買|零採買|不補買|不想出門買)", message):
+        options["max_buy"] = _count(shopping[1], 0, 5, "補買種數請選 0–5 種，並以整數表示。")
+    only_stock = re.search(r"只用(?:我(?:家|目前|現在)?(?:的)?)?(?:家裡|冰箱|現有|手邊)", message)
+    if only_stock or re.search(r"(?:不想買|不用買|不要買|不買|零採買|不補買|不想出門買)", message):
         options["max_buy"] = 0
+    if only_stock or re.search(r"(?:用|看看|看|照)(?:我(?:家|目前|現在)?(?:的)?)?(?:現有|冰箱|手邊|有什麼)的?食材|看(?:看)?我有什[麼么]", message):
+        options["focus"] = ""
+        options.pop("recipe_id", None)
     if re.search(r"(?:清除排除|取消忌口|都可以吃|沒有忌口)", message):
         options["excludes"] = []
     aliases = sorted(ALIASES, key=len, reverse=True)
     known_start = "(?:" + "|".join(re.escape(alias) for alias in aliases) + ")"
-    exclusion_cue = r"(?:不想吃|不想用|不吃|排除|不要放|不要加|不要用|不要|不放|不加)"
+    exclusion_cue = r"(?:不能吃|不想吃|不想用|不吃|排除|避開|不要放|不要加|不要用|不要|不放|不加)"
     # A following positive request is a separate condition, even without punctuation.
     choice_end = rf"(?=[，,。；;？?\n]|{exclusion_cue}|想用|想吃|想煮|用掉|指定|最多|補買|改成|但|然後|我有|我家有|(?<!食)(?:用|有)\s*{known_start}|$)"
     choices = re.findall(exclusion_cue + r"\s*(.*?)" + choice_end, message, re.IGNORECASE)
+    allergy_reaction = r"(?:會過敏|有過敏反應|過敏)"
+    allergy_targets = re.findall(rf"(?<!不)(?<!沒)對於?\s*([^。；;！？?\n]+?)\s*{allergy_reaction}", message)
+    allergy_list = rf"{known_start}(?:\s*[、，,及和跟與]\s*{known_start})*"
+    allergy_targets += re.findall(rf"(?:^|[，,。；;！？?\n])\s*({allergy_list})\s*{allergy_reaction}", message,
+                                  re.IGNORECASE)
+    choices.extend(item for item in allergy_targets if not re.search(r"(?:不|沒有|沒)\s*$", item))
     for choice in choices:
         if re.match(r"(?:買|補買|出門買|採買)", choice):
             continue
@@ -66,6 +102,7 @@ def recognize_options(message: str, previous: dict | None = None) -> dict:
         name = requested_ingredient(message[use.end():])
         if name:
             options["focus"] = name
+            options.pop("recipe_id", None)
             break
     else:
         # Ingredient-first questions are also explicit: "牛肉可以做什麼？".
@@ -74,8 +111,10 @@ def recognize_options(message: str, previous: dict | None = None) -> dict:
             name = requested_ingredient(query[1])
             if name:
                 options["focus"] = name
+                options.pop("recipe_id", None)
     if re.search(r"(?:不限食材|清除指定|取消指定)", message):
         options["focus"] = ""
+        options.pop("recipe_id", None)
     return options
 
 
@@ -103,8 +142,10 @@ def plan_summary(plan: dict) -> str:
         lines.append(plan["message"])
     for index, menu in enumerate(plan["matched"][:3], 1):
         missing = "、".join(f"{row['name']} {row['quantity']:g} {row['unit']}" for row in menu["missing"])
+        used = "、".join(f"{row['name']} {row['quantity']:g} {row['unit']}" for row in menu.get("stock_used", []))
         urgent = "、".join(menu["urgent"])
         lines.append(f"**{index}. {menu['name']}** · 約 {menu['minutes']} 分鐘\n"
+                     + (f"用到庫存 {used}。" if used else "")
                      + (f"需補買 {missing}。" if missing else "目前庫存足夠。")
                      + (f"優先用掉 {urgent}。" if urgent else ""))
     if not plan["matched"]:
@@ -115,6 +156,13 @@ def plan_summary(plan: dict) -> str:
             lines.append(f"最接近的是 **{closest['name']}**，需要補買 {lacks}。")
         for menu in plan.get("alternatives", []):
             lines.append(f"也可改用其他食材製作 **{menu['name']}**，請先調整指定食材再規劃。")
+    for recipe in plan.get("public_suggestions", []):
+        used = "、".join(recipe["stock_used"])
+        lines.append(f"公開食譜 **{recipe['name']}** · 可用庫存 {used} · 原食譜需準備 {recipe['missing_count']} 種，"
+                     f"另有 {recipe['check_count']} 項份量待核對。" +
+                     ("超過本次補買上限，僅供參考。" if recipe.get("over_limit") else ""))
+    if plan.get("public_search_note"):
+        lines.append(plan["public_search_note"])
     return "\n\n".join(lines)
 
 

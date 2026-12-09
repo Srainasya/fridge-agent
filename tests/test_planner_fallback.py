@@ -114,6 +114,28 @@ class PlannerFallbackTests(unittest.TestCase):
         self.assertFalse(any(item["name"] == "未知自訂食材"
                              for menu in plan["alternatives"] for item in menu["needed"]))
 
+    def test_pantry_first_ranks_rice_from_raw_stock_and_drops_unrelated_dishes(self):
+        self.add("米", 1000)
+        self.add("香菇", 200)
+        self.add("紅蘿蔔", 200)
+        self.add("香腸", 1)
+        options = {**self.options, "focus": "", "max_buy": 1}
+        plan = self.fridge.plan(options, self.day)
+        first = plan["matched"][0]
+        self.assertEqual(first["name"], "香菇紅蘿蔔炊飯")
+        self.assertEqual(first["missing"], [])
+        self.assertEqual({row["name"]: row["quantity"] for row in first["stock_used"]},
+                         {"米": 160, "香菇": 100, "紅蘿蔔": 100})
+        self.assertNotIn("simple-bok-choy", [meal["id"] for meal in plan["matched"]])
+        self.assertNotIn("simple-rice", [meal["id"] for meal in plan["matched"]])
+        self.assertFalse(plan["needs_discovery"])
+
+    def test_a_seasoning_alone_does_not_make_an_unrelated_dish_a_match(self):
+        self.fridge.add([{"name": "醬油", "quantity": 50, "unit": "mL"}], action_id="seasoning-fixture")
+        plan = self.fridge.plan({**self.options, "focus": "", "max_buy": 5}, self.day)
+        self.assertEqual(plan["matched"], [])
+        self.assertIsNone(plan["closest"])
+
 
 if __name__ == "__main__":
     unittest.main()

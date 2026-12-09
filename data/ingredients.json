@@ -5,6 +5,7 @@
   "紅蘿蔔": {"unit": "g", "aliases": ["胡蘿蔔", "carrots", "carrot"], "api": "carrots"},
   "青蔥": {"unit": "g", "aliases": ["蔥", "蔥花", "spring onions", "scallion"], "api": "spring_onions"},
   "白飯": {"unit": "g", "aliases": ["熟白飯", "炒飯用白飯", "cooked rice"], "api": "rice"},
+  "米": {"unit": "g", "aliases": ["白米", "生米", "raw rice", "uncooked rice"], "api": "rice"},
   "雞胸肉": {"unit": "g", "aliases": ["雞胸", "chicken breast"], "api": "chicken_breast"},
   "醬油": {"unit": "mL", "aliases": ["soy sauce", "薄鹽醬油"], "api": "soy_sauce"},
   "食用油": {"unit": "mL", "aliases": ["油", "沙拉油", "植物油", "vegetable oil"], "api": "vegetable_oil"},

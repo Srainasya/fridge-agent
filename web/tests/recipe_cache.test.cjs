@@ -33,13 +33,13 @@ const fixtureDetails = {...fixtureRecipe, live: false, cached: true, cache_statu
   instructions: "The original cooking instructions.", message: "更新未成功，使用先前取得的資料。"};
 
 const context = vm.createContext({
-  console, URL, Blob, Intl, Date, Map, Set, Number, String, Object, Array, JSON, Promise,
+  console, URL, Blob, Intl, Date, Map, Set, Number, String, Object, Array, JSON, Promise, AbortController,
   encodeURIComponent, crypto: {randomUUID: () => "fixture-operation-1234"},
   Option: class { constructor(text, value) { this.text = text; this.value = value; } },
   localStorage: {getItem: () => null, setItem() {}}, setTimeout: () => 1, clearTimeout() {},
   document: {querySelector: element, querySelectorAll: () => [], addEventListener() {}},
   fetch: async (url, init) => {
-    requests.push({url, body: init ? JSON.parse(init.body) : undefined});
+    requests.push({url, body: init?.body ? JSON.parse(init.body) : undefined});
     const data = url === "/api/state"
       ? {mode: "fixture", today: "2026-12-02", ingredients: [], lots: [], history: [], excludes: []}
       : url.startsWith("/api/calendar") ? {days: [], events: []}
@@ -90,6 +90,14 @@ const resultsHtml = () => element("#discover-results").innerHTML;
   render({...fixtureResult, live: false, cached: false, message: "這次未能取得資料。"});
   assert.match(resultsHtml(), /食譜暫時無法讀取/);
   assert.doesNotMatch(resultsHtml(), /家常牛肉燉菜|暫時顯示先前的搜尋結果/);
+
+  render({...fixtureResult, live: false, cached: false, error_code: "no_results", results: []});
+  assert.match(resultsHtml(), /還沒有找到食譜/);
+  assert.doesNotMatch(resultsHtml(), /暫時無法讀取/);
+
+  render({...fixtureResult, live: false, cached: false, error_code: "unsupported_query", query: "白花椰菜"});
+  assert.match(resultsHtml(), /目前無法用「白花椰菜」搜尋公開食譜/);
+  assert.doesNotMatch(resultsHtml(), /暫時無法讀取/);
 
   render({...fixtureResult, live: false, cached: true, cache_status: "stale", results: []});
   assert.match(resultsHtml(), /暫時顯示先前的搜尋結果/);

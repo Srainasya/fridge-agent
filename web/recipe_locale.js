@@ -75,14 +75,9 @@ var RecipeLocale = (() => {
   }
 
   function faithfulNumbers(source, translated) {
-    const numbers = source.match(/\d+(?:[.,/]\d+)*/g) || [];
-    const remaining = translated.match(/\d+(?:[.,/]\d+)*/g) || [];
-    return numbers.every(number => {
-      const index = remaining.indexOf(number);
-      if (index < 0) return false;
-      remaining.splice(index, 1);
-      return true;
-    });
+    const numbers = text => text.normalize('NFKC').replaceAll('⁄', '/').match(/\d+(?:[.,/]\d+)*/g) || [];
+    const expected = numbers(source), actual = numbers(translated);
+    return expected.length === actual.length && expected.every((number, index) => number === actual[index]);
   }
 
   async function timeLimit(promise, duration) {
@@ -101,7 +96,7 @@ var RecipeLocale = (() => {
     const heading = {'serve':'上桌', 'serve:':'上桌', 'serving':'上桌', 'serving:':'上桌'}[key(text)];
     if (heading) return heading;
     const previous = cached(text);
-    if (previous) return previous;
+    if (previous && faithfulNumbers(text, previous)) return previous;
     if (Date.now() >= deadline) return '';
     if (inflight.has(text)) return inflight.get(text);
     const promise = (async () => {

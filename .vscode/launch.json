@@ -1,0 +1,33 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "冰箱開飯（Streamlit）",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "streamlit",
+            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "cwd": "${workspaceFolder}",
+            "envFile": "${workspaceFolder}/.env",
+            "console": "integratedTerminal",
+            "args": [
+                "run",
+                "streamlit_app.py",
+                "--server.address=127.0.0.1",
+                "--server.port=8501",
+                "--browser.gatherUsageStats=false"
+            ]
+        },
+        {
+            "name": "冰箱開飯（食譜與庫存網頁）",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/run_app.py",
+            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "cwd": "${workspaceFolder}",
+            "envFile": "${workspaceFolder}/.env",
+            "console": "integratedTerminal",
+            "args": ["--browser"]
+        }
+    ]
+}

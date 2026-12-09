@@ -201,6 +201,23 @@ test("a Chinese response that drops a numerical token is rejected, including ove
   assert.equal(JSON.parse(h.data.get(STORE) || "[]").length, 0);
 });
 
+test("translated instructions cannot add or reorder numbers, including an old cached translation", async () => {
+  const source = publicDetail({instructions:"Bake at 180 degrees for 15 minutes."});
+  const h = harness();
+  h.data.set(STORE, JSON.stringify([{text:source.instructions, zh:"烤 180 度、15 分鐘，再烤 20 分鐘。", at:NOW}]));
+  h.setService(async () => translated("先烤 15 分鐘，再把烤箱調到 180 度。"));
+  const result = await h.api.localizeDetail(source, "52772");
+  assert.equal(result.instructions_zh, source.instructions);
+  assert.equal(result.language, "partial");
+  assert.equal(h.remote().length, 1);
+
+  const uncached = harness();
+  uncached.setService(async () => translated("烤 180 度、15 分鐘，再烤 20 分鐘。"));
+  const added = await uncached.api.localizeDetail(source, "52772");
+  assert.equal(added.instructions_zh, source.instructions);
+  assert.equal(added.language, "partial");
+});
+
 test("long instructions are chunked within the UTF-8 limit and retain all step numbers", async () => {
   const h = harness();
   const instructions = Array.from({length:35}, (_, index) =>

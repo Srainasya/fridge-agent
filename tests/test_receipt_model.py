@@ -118,13 +118,17 @@ class ReceiptModelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, [{"name": "未登記食材", "quantity": None, "unit": "", "expiry": "", "location": "冷藏"}])
 
     async def test_malformed_json_or_rows_reports_a_recoverable_error(self):
-        bad_payloads = ["not JSON", "[]", "null", {"rows": []}, {"rows": "not a list"},
+        bad_payloads = ["not JSON", "[]", "null", {"rows": "not a list"},
                         {"rows": ["not an item"]}, {"rows": [{}] * 26}]
         for payload in bad_payloads:
             with self.subTest(payload=str(payload)[:60]):
                 with patch.object(maf, "receipt_agent", return_value=self.fake_agent(payload)):
                     with self.assertRaisesRegex(KitchenError, "收據辨識沒有可用的明細.*CSV.*手動登記"):
                         await maf.read_receipt(b"fixture", "image/png", object())
+
+    async def test_no_visible_ingredients_returns_an_empty_preview(self):
+        with patch.object(maf, "receipt_agent", return_value=self.fake_agent({"rows": []})):
+            self.assertEqual(await maf.read_receipt(b"fixture", "image/png", object()), [])
 
     async def test_model_configuration_errors_are_preserved_and_provider_errors_are_not_exposed(self):
         with patch.object(maf, "receipt_agent", side_effect=KitchenError("Azure 模式需要端點、部署名稱與金鑰。")):

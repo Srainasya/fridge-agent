@@ -130,6 +130,7 @@ class RecipeApiTests(unittest.TestCase):
         self.assertFalse(result["live"])
         self.assertFalse(result["matches_query"])
         self.assertEqual(result["results"], [])
+        self.assertEqual(result["error_code"], "unsupported_query")
         self.assertIn("測試用未知食材", result["message"])
         self.assertIn("更換食材", result["message"])
 

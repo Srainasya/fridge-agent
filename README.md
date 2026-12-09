@@ -15,7 +15,7 @@ git clone https://github.com/xieyanjia/fridge-agent.git
 cd fridge-agent
 ```
 
-第一次執行時，雙擊 **Start_Demo.cmd** 可開啟示範。需要完整 MAF 與 Chainlit 的組員，依下方步驟使用 Python 3.12 安裝環境，並從 `.env.example` 建立自己的 `.env`。
+第一次執行時，雙擊 **Start_Demo.cmd** 可開啟示範。需要啟用 MAF 的組員，依下方步驟使用 Python 3.12 安裝環境，並從 `.env.example` 建立自己的 `.env`。
 
 用 GitHub Desktop 更新時，先按 **Fetch origin / Pull origin** 取得組員的最新版本。修改完成後，填寫本次修改的簡短說明，按 **Commit**，再按 **Push origin** 上傳。多人同時改同一個功能時，可先用 **Current branch → New branch** 建立自己的分支，推送後按 **Create Pull Request**，讓組員檢查後合併。
 
@@ -37,7 +37,7 @@ git push -u origin feature/my-change
 
 ## 一分鐘打開 Demo
 
-日常使用與 HTTP MCP 展示可雙擊 **Start_App.cmd**，或在已安裝依賴的 Python 3.12 環境執行 `python run_app.py --browser`。這個入口先啟動並驗證本機食譜 MCP，再以 MAF 模式啟動 8763 網頁；保留 `instance/kitchen.sqlite3` 的既有庫存，不加入示範食材，且固定關閉 Azure／Ollama 模型。可用本機 `PANTRY_PYTHON` 環境變數指定 Python 執行檔。`Start_Demo.cmd` 則仍是隔離庫存的示範入口。
+日常使用與 HTTP MCP 展示可雙擊 **Start_App.cmd**，或在已安裝依賴的 Python 3.12 環境執行 `python run_app.py --browser`。程式先啟動並驗證本機食譜 MCP，再以 MAF 模式啟動 8763 網頁。日常庫存保存在 `instance/kitchen.sqlite3`，模型來源由 `.env` 的 `PANTRY_LLM` 決定。可用本機 `PANTRY_PYTHON` 環境變數指定 Python 執行檔。雙擊 `Start_Demo.cmd` 可使用隔離的示範庫存。
 
 需要 Python 3.10 以上。第一次先安裝圖片輸出套件，再於 Windows 雙擊 **Start_Demo.cmd**，或直接啟動：
 
@@ -63,13 +63,13 @@ python web_demo.py --demo --browser
 | 時間 | 操作 | 老師看得到的結果 |
 |---|---|---|
 | 0:00–1:00 | 選兩人份、指定豆腐、最多補買一種，排除雞蛋 | 「阿嬤的金磚小被被」缺 **180 g** 豆腐。庫存中已過標示日期的 200 g 批次仍可查到。 |
-| 1:00–2:00 | 上傳 `data/demo_receipt.png`，或點「試用示範收據」。核對後按「確認入庫」 | 新增嫩豆腐 300 g 和番茄 200 g。可用豆腐由 120 g 變成 **420 g**，「我家的紅白小火山」變成庫存足夠。 |
+| 1:00–2:00 | 點「試用示範收據」，核對後按「確認入庫並規劃晚餐」 | 新增嫩豆腐 300 g 和番茄 200 g。可用豆腐由 120 g 變成 **420 g**，「我家的紅白小火山」變成庫存足夠。 |
 | 2:00–3:00 | 輸入「改成三人份，不買」 | 保留豆腐和排除雞蛋。兩人份豆腐 300 g 換算為三人份 450 g，最接近的菜還缺 **30 g 豆腐**。 |
 | 3:00–4:30 | 改回「兩人份」。查看我家的紅白小火山，確認煮完，再撤銷 | 依批次用掉 120 g 和 180 g。庫存由 420 g 變成 **120 g**，撤銷後回到 **420 g**。 |
 | 4:30–5:15 | 選豆腐或雞胸肉，點「查食譜 API」 | 顯示公開查詢結果與來源。暫時斷線時使用上次成功資料，並標示原取得時間。 |
 | 5:15–6:00 | 展開「這次怎麼算」，或切到 DevUI | 展示實際 Workflow 步驟與檔案型 MCP。 |
 
-## 在 VS Code 啟用 MAF 與 Chainlit
+## 在 VS Code 啟用 MAF 網頁
 
 在專案資料夾開啟 VS Code。建議使用 Python 3.12。選擇 `.venv\Scripts\python.exe` 作為 Python 解譯器。
 
@@ -77,18 +77,32 @@ python web_demo.py --demo --browser
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-.\.venv\Scripts\chainlit.exe run chainlit_app.py --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe run_app.py --browser
 ```
 
-開啟 [http://127.0.0.1:8000](http://127.0.0.1:8000)。可貼上「兩人份，不吃雞蛋，想用豆腐，最多補買一種」，接著輸入 `/示範收據`、`/庫存`、`/食譜 豆腐`。點選聊天訊息底下的操作，就能確認入庫、查看食譜、確認煮完與撤銷。若要修改辨識結果，可輸入 `/修正 1 嫩豆腐 300 g`，再點新預覽的確認鍵。
+開啟 [冰箱開飯](http://127.0.0.1:8763)，在「晚餐對話」輸入「兩人份，不吃雞蛋，想用豆腐，最多補買一種」。可在「我的食材」上傳收據、直接修改預覽明細，核對後確認入庫。查詢公開食譜請開啟「食譜」頁面。
 
-MAF 可單獨搭配本機 Web。若先練課堂後端，可安裝 `requirements-maf.txt` 與 `requirements-web.txt`，再執行：
+### 啟動 Streamlit 聊天介面
+
+安裝 `requirements.txt` 後，用 VS Code 開啟 `fridge-agent` 資料夾。從「執行與偵錯」選擇 **冰箱開飯（Streamlit）** 並按 **F5**。也可雙擊 **Start_Streamlit.cmd**，或在終端機執行下列指令。
+
+```powershell
+.\.venv\Scripts\python.exe -m streamlit run streamlit_app.py --server.address 127.0.0.1 --server.port 8501
+```
+
+開啟 [Streamlit 聊天介面](http://127.0.0.1:8501)。可用 `/庫存` 查庫存、`/食譜 豆腐` 查公開食譜，或在輸入框附上收據照片或食材 CSV。可在確認入庫前直接編輯表格，也可輸入 `/修正 1 嫩豆腐 300 g`。要練習入庫而使用獨立的示範庫存，可以在啟動前設定 `$env:PANTRY_DEMO='1'`。
+
+設定 Azure 或 Ollama 後，以 `/聊 問題` 取得串流回覆，同一個瀏覽器工作階段會延續對話。`/網搜 豆腐` 可使用 Azure Responses 網搜，需要部署支援網搜工具。
+
+### 以隔離庫存練習 MAF 網頁
+
+若要用隔離的示範庫存練習 MAF，執行下列指令。
 
 ```powershell
 .\.venv\Scripts\python.exe web_demo.py --demo --maf --browser
 ```
 
-工作流每次建立新的試算。SQLite 保留家庭狀態。示範模式讀取內附樣本收據的對應明細，真正的多模態辨識請切換 Azure 或 Ollama。
+「試用示範收據」會載入預填明細。上傳照片時，收據 Agent 透過 Azure 或 Ollama 的影像模型讀取原圖。
 
 ### 家庭私房菜與公開食譜
 
@@ -112,8 +126,8 @@ MAF 可單獨搭配本機 Web。若先練課堂後端，可安裝 `requirements-
 
 也可選擇 `PANTRY_LLM=ollama`，在當前電腦啟動 Ollama 與選定模型。範例設定用 Llama 作文字對話、Gemma 作圖片輸入，可替換為已安裝且支援相應功能的模型。
 
-- `/聊 這個冰箱目前有什麼？` 走 MAF 正式模型串流，多輪 Agent Session 會延續對話。
-- `/網搜 豆腐` 在 Azure 模式嘗試 Responses 的搜尋工具。請使用已啟用該工具的部署。Demo 與 Ollama 模式走公開食譜搜尋。
+- 從「晚餐對話」輸入規劃條件。模型啟用後，晚餐 Agent 可呼叫 Workflow 試算，後續訊息可沿用前一輪的規劃條件。
+- 從「食譜」查詢 TheMealDB，或在模型與食譜 MCP 可用時交給食譜助理搜尋。
 - 照片上的包裝數量、實際重量和標示日期都可以在入庫前複核。圖上沒有日期時可依包裝補填。
 
 ### 啟用 HTTP MCP 和 DevUI
@@ -130,13 +144,14 @@ MAF 可單獨搭配本機 Web。若先練課堂後端，可安裝 `requirements-
 |---|---|
 | VS Code、Python | Python 環境與可重現的套件版本 |
 | Azure OpenAI、Ollama | `maf_app.py` 的兩種模型來源 |
-| 文字生成、串流、影像 | `maf_app.py` 的 Agent 與 `chainlit_app.py` 的訊息事件 |
-| 多輪、函數呼叫 | `talk.py` 的條件延續，MAF Agent Session 和庫存查詢工具 |
-| 網搜、食譜 API | Responses 網搜、TheMealDB 公開食譜 API |
+| 文字生成、影像 | `maf_app.py` 的晚餐與收據辨識 Agent |
+| 多輪、函數呼叫 | `talk.py` 的條件延續與晚餐 Agent 的試算工具 |
+| 食譜搜尋 | 食譜助理的 MCP 工具與 TheMealDB 公開食譜 API |
 | 自建 MCP、遠端 MCP、檔案型 MCP | `mcp_files.py` 的 stdio 與 `mcp_recipes.py` 的 Streamable HTTP |
 | 多重 Agent、Workflow | 收據辨識與晚餐規劃 Agent，三步驟規劃流程 |
 | Agent Skill | `app_skills/dinner-planning/SKILL.md` 與規則資源 |
-| Chainlit、DevUI | `chainlit_app.py` 與 `devui_demo.py` |
+| 網頁、DevUI | `web_demo.py`、`web/` 與 `devui_demo.py` |
+| Streamlit 對話與串流 | `streamlit_app.py` 與 `Start_Streamlit.cmd` |
 | 檔案、狀態持久化 | CSV 匯入、PNG 採買圖片、SQLite 庫存與日曆紀錄 |
 
 ## 測試與來源
@@ -152,8 +167,6 @@ python -m unittest discover -s tests -v
 - [MS Ignite 2026 Experience Share](https://mobiledev.tw/ms-ignite-2026-experience-share/)
 - [MAF Agent Skill](https://mobiledev.tw/agent-skill-in-mafmicrosoft-agent-framework/)
 - [DevUI for MAF](https://mobiledev.tw/devui-for-maf/)
-- [MAF with Chainlit](https://mobiledev.tw/maf-with-chainlit/)
 - [MAF with Workflow](https://mobiledev.tw/maf-with-workflow/)
 - [TheMealDB API](https://www.themealdb.com/api.php)
 - [Agent Skills](https://learn.microsoft.com/en-us/agent-framework/agents/skills?pivots=programming-language-python)
-- [Chainlit 文件](https://docs.chainlit.io/)

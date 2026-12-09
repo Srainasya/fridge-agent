@@ -30,14 +30,15 @@ class FamilyRecipeTests(unittest.TestCase):
         for recipe in catalog:
             with self.subTest(recipe=recipe["name"]):
                 self.assertIn(recipe["source"], {"我家的私房菜", "我家的隨手菜"})
-                self.assertTrue(recipe["family_note"])
-                self.assertGreaterEqual(len(recipe["steps"]), 3)
+                if not recipe["id"].startswith("family-user-"):
+                    self.assertTrue(recipe["family_note"])
+                    self.assertGreaterEqual(len(recipe["steps"]), 3)
                 self.assertNotIn("TheMealDB", recipe["source"])
 
     def test_new_family_dishes_are_quantified_for_matching(self):
         for recipe in RECIPES:
             with self.subTest(recipe=recipe["id"]):
-                self.assertTrue(set(recipe["ingredients"]) <= set(INGREDIENTS))
+                self.assertTrue(set(recipe["ingredients"]) <= set(INGREDIENTS) | set(recipe.get("units", {})))
                 menu = match_recipe(recipe, [], 3, date(2026, 12, 2))
                 self.assertEqual(menu["servings"], 3)
                 self.assertEqual(len(menu["missing"]), len(recipe["ingredients"]))

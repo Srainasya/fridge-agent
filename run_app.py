@@ -1,4 +1,4 @@
-"""Start the persistent web app and its recipe MCP without enabling AI models."""
+"""Start the web app and its recipe MCP using the selected model configuration."""
 from __future__ import annotations
 
 import argparse
@@ -10,10 +10,11 @@ ROOT = Path(__file__).resolve().parent
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="啟動冰箱開飯與食譜 MCP（不呼叫 AI 模型）")
+    parser = argparse.ArgumentParser(description="啟動冰箱開飯與食譜 MCP")
     parser.add_argument("--port", type=int, default=8763)
     parser.add_argument("--mcp-port", type=int, default=8765)
     parser.add_argument("--browser", action="store_true")
+    parser.add_argument("--demo", action="store_true", help="使用隔離的示範庫存")
     args = parser.parse_args()
     if not all(1024 <= port <= 65535 for port in (args.port, args.mcp_port)) or args.port == args.mcp_port:
         parser.error("網頁與 MCP 需使用不同的 1024–65535 連接埠。")
@@ -32,9 +33,8 @@ def main() -> None:
     except ImportError:
         parser.error("請先在 Python 3.12 環境安裝 requirements-maf.txt 與 requirements-web.txt。")
 
-    # This launcher intentionally keeps all paid/local model inference off.
-    os.environ["PANTRY_LLM"] = "demo"
-    os.environ["PANTRY_DEMO"] = "0"
+    os.environ.setdefault("PANTRY_LLM", "demo")
+    os.environ["PANTRY_DEMO"] = "1" if args.demo else "0"
     os.environ["PANTRY_FILE_MCP"] = "1"
     os.environ["PANTRY_RECIPE_MCP_URL"] = f"http://127.0.0.1:{args.mcp_port}/mcp"
     os.environ["PANTRY_MCP_PORT"] = str(args.mcp_port)
@@ -42,14 +42,20 @@ def main() -> None:
     os.environ["PANTRY_DB"] = str((database if database.is_absolute() else ROOT / database).resolve())
     os.chdir(ROOT)
     try:
-        ready = start(args.mcp_port, timeout=12)
+        ready = start(args.mcp_port, timeout=12).get("ready")
     except Exception:
-        parser.error("食譜 MCP 尚未就緒。可執行 python mcp_local.py check 檢查服務。")
-    if not ready.get("ready"):
-        parser.error("食譜 MCP 尚未就緒，沒有啟動網頁。")
+        ready = False
+    if not ready:
+        # The recipe adapters use their direct provider when the local service is unavailable.
+        os.environ.pop("PANTRY_RECIPE_MCP_URL", None)
+        print("本機食譜 MCP 暫時無法啟動，網頁會使用可用的查詢來源。", file=sys.stderr)
 
     import web_demo
-    sys.argv = ["web_demo.py", "--maf", "--port", str(args.port)] + (["--browser"] if args.browser else [])
+    sys.argv = ["web_demo.py", "--maf", "--port", str(args.port)]
+    if args.browser:
+        sys.argv.append("--browser")
+    if args.demo:
+        sys.argv.append("--demo")
     web_demo.main()
 
 

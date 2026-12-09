@@ -15,7 +15,8 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from ssl import SSLError
 
-from kitchen import INGREDIENTS, RECIPES, KitchenError, ingredient
+from kitchen import INGREDIENTS, KitchenError, family_recipes, ingredient
+from public_recipe_plan import translations
 from simple_meals import SIMPLE_RECIPES
 import recipe_cache
 
@@ -38,6 +39,7 @@ SEARCH_TERMS = {
     "蘑菇": "mushrooms", "香菇": "mushrooms", "菇類": "mushrooms",
     "mushroom": "mushrooms", "花椰菜": "broccoli", "青花菜": "broccoli",
     "茄子": "aubergine", "小黃瓜": "cucumber", "地瓜": "sweet_potatoes",
+    "香腸": "sausage", "sausage": "sausage",
 }
 
 
@@ -95,25 +97,34 @@ def _fallback(selected: str, message: str, *, provider: str = "themealdb", code:
             "search_links": [{"name": "搜尋公開食譜",
                               "url": "https://www.google.com/search?" + urlencode({"q": selected + " 食譜"})}],
             "message": message + " 上方「我家的私房菜」仍可依庫存規劃，也可以更換食材後再查公開食譜。"}
-    term = INGREDIENTS.get(selected, {}).get("api") or SEARCH_TERMS.get(selected.casefold())
-    if browser_retry and os.getenv("THEMEALDB_KEY", "1") == "1" and term:
-        result["browser_fallback"] = {"search_term": term, "key": "1"}
+    if browser_retry and os.getenv("THEMEALDB_KEY", "1") == "1":
+        if term := search_term(selected):
+            result["browser_fallback"] = {"search_term": term, "key": "1"}
     return result
+
+
+def search_term(selected: str) -> str | None:
+    selected = ingredient(selected)
+    term = INGREDIENTS.get(selected, {}).get("api") or SEARCH_TERMS.get(selected.casefold())
+    if term:
+        return term
+    return next((name.replace(" ", "_") for name, label in translations().items()
+                 if label.casefold() == selected.casefold() and re.fullmatch(r"[a-z][a-z -]{1,50}", name)), None)
 
 
 def _search_themealdb(selected: str) -> dict:
     selected = ingredient(selected)
-    search_term = INGREDIENTS.get(selected, {}).get("api") or SEARCH_TERMS.get(selected.casefold())
-    if not search_term:
-        return _fallback(selected, f"「{selected}」尚未設定公開食譜的搜尋名稱。")
+    term = search_term(selected)
+    if not term:
+        return _fallback(selected, f"「{selected}」尚未設定公開食譜的搜尋名稱。", code="unsupported_query")
     try:
-        response = fetch("filter", i=search_term)
+        response = fetch("filter", i=term)
         if "meals" not in response:
             return _fallback(selected, "TheMealDB 回傳格式不完整，請稍後重試。", code="invalid_response")
         raw = response["meals"]
         search_mode = "ingredient"
         if raw is None or raw == []:
-            response = fetch("search", s=search_term.replace("_", " "))
+            response = fetch("search", s=term.replace("_", " "))
             if "meals" not in response:
                 return _fallback(selected, "TheMealDB 回傳格式不完整，請稍後重試。", code="invalid_response")
             raw = response["meals"]
@@ -124,7 +135,7 @@ def _search_themealdb(selected: str) -> dict:
             return _fallback(selected, "TheMealDB 回傳格式不正確，請稍後重試。", code="invalid_response")
         summaries = []
         seen = set()
-        private_names = {recipe["name"].strip().casefold() for recipe in [*RECIPES, *SIMPLE_RECIPES]}
+        private_names = {recipe["name"].strip().casefold() for recipe in [*family_recipes(), *SIMPLE_RECIPES]}
         for row in raw:
             if not isinstance(row, dict):
                 continue
@@ -146,7 +157,7 @@ def _search_themealdb(selected: str) -> dict:
             return _fallback(selected, "TheMealDB 回傳資料缺少有效的食譜名稱或編號，請稍後重試。", code="invalid_response")
         return {"query": selected, "source": NAME, "provider": "themealdb", "live": True,
                 "cached": False,
-                "search_term": search_term.replace("_", " "), "total": len(raw),
+                "search_term": term.replace("_", " "), "total": len(raw),
                 "search_mode": search_mode,
                 "message": "依菜名補充搜尋，請在食譜中核對實際食材。" if search_mode == "recipe_name" else "",
                 "matches_query": True, "results": summaries,

@@ -98,6 +98,12 @@ SIMPLE_RECIPES = [
 
 
 SIMPLE_RECIPES += [
+    {"id": "simple-shiitake-carrot-rice", "name": "香菇紅蘿蔔炊飯", "servings": 2, "minutes": 40,
+     "ingredients": {"米": 160, "香菇": 100, "紅蘿蔔": 100},
+     "family_note": "香菇與紅蘿蔔直接鋪在米上，讓電鍋一次把飯和菜煮熟。",
+     "steps": ["洗米瀝乾。新鮮香菇去硬蒂切片，紅蘿蔔切小丁。",
+               "依米的包裝或電鍋刻度加清水，將香菇與紅蘿蔔鋪在生米上，一起煮到米飯與蔬菜熟透。",
+               "煮好後翻拌，依份數分盛。"], "source": SOURCE},
     {"id": "simple-scallion-beef", "name": "我們家的蔥浪牛肉", "servings": 2, "minutes": 18,
      "ingredients": {"牛肉": 300, "青蔥": 20, "醬油": 10, "食用油": 8},
      "family_note": "蔥白先炒軟，蔥綠最後成浪，醬汁只收成薄薄一層，不讓牛肉泡在醬裡。",

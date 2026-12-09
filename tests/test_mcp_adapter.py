@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import recipe_api
 from kitchen import KitchenError
@@ -216,6 +216,70 @@ class McpAdapterTests(unittest.IsolatedAsyncioTestCase):
             pass
         self.adapter._test_httpx.AsyncClient.assert_not_called()
         self.assertNotIn("http_client", self.adapter.MCPStreamableHTTPTool.call_args.kwargs)
+
+    async def test_recipe_agent_mounts_only_public_tools_and_reports_completed_model_call(self):
+        adapter = self.adapter
+        events = []
+        server = SimpleNamespace(functions=[object()], call_tool=AsyncMock())
+        tool_context = MagicMock()
+        tool_context.__aenter__ = AsyncMock(side_effect=lambda *_args: events.append("connect") or server)
+        tool_context.__aexit__ = AsyncMock(side_effect=lambda *_: events.append("disconnect"))
+        adapter.MCPStreamableHTTPTool = MagicMock(return_value=tool_context)
+        result = SimpleNamespace(text="找到豆腐食譜", messages=[SimpleNamespace(contents=[
+            SimpleNamespace(type="function_call", name="meals_by_ingredient", call_id="completed",
+                            parse_arguments=Mock(return_value={"ingredient": "豆腐"})),
+            SimpleNamespace(type="function_result", call_id="completed", exception=None),
+            SimpleNamespace(type="function_call", name="get_meal", call_id="failed",
+                            parse_arguments=Mock(return_value={"id": "52947"})),
+            SimpleNamespace(type="function_result", call_id="failed", exception="unavailable"),
+        ])])
+        async def model_run(*_args, **_kwargs):
+            events.append("run")
+            middleware, = adapter.Agent.call_args.kwargs["middleware"]
+            context = SimpleNamespace(function=SimpleNamespace(name="meals_by_ingredient"),
+                                      arguments={"ingredient": "豆腐"}, metadata={"call_id": "completed"})
+            await middleware(context, AsyncMock())
+            self.assertEqual(context.arguments, {"ingredient": "tofu"})
+            return result
+
+        agent = SimpleNamespace(run=AsyncMock(side_effect=model_run))
+        agent_context = MagicMock()
+        agent_context.__aenter__ = AsyncMock(return_value=agent)
+        agent_context.__aexit__ = AsyncMock(return_value=False)
+        adapter.Agent = MagicMock(return_value=agent_context)
+
+        framework = SimpleNamespace(function_middleware=lambda function: function)
+        with (patch.dict(os.environ, {"PANTRY_AGENT_MCP_URL": adapter.PIPEWORX_RECIPE_MCP_URL}),
+              patch.dict("sys.modules", {"agent_framework": framework}),
+              patch.object(adapter, "provider", return_value=object())):
+            answer = await adapter.ask_recipe_agent("  找豆腐食譜  ")
+
+        self.assertEqual(events, ["connect", "run", "disconnect"])
+        agent.run.assert_awaited_once_with("找豆腐食譜", tools=server, options={})
+        server.call_tool.assert_not_awaited()
+        tool_options = adapter.MCPStreamableHTTPTool.call_args.kwargs
+        self.assertEqual(tool_options["url"], adapter.PIPEWORX_RECIPE_MCP_URL)
+        self.assertEqual(tool_options["allowed_tools"], ["meals_by_ingredient", "search_meals", "get_meal"])
+        self.assertFalse(tool_options["load_prompts"])
+        self.assertIn("豆腐 = tofu", adapter.Agent.call_args.kwargs["instructions"])
+        self.assertEqual(answer, {"text": "找到豆腐食譜", "transport": "遠端 HTTP MCP",
+                                  "tools_used": ["meals_by_ingredient"], "mcp_host": "gateway.pipeworx.io",
+                                  "tool_calls": [{"name": "meals_by_ingredient",
+                                                  "arguments": {"ingredient": "豆腐"},
+                                                  "sent_arguments": {"ingredient": "tofu"}}]})
+
+    async def test_recipe_agent_requires_model_and_rejects_plaintext_remote_endpoint(self):
+        adapter = self.adapter
+        with patch.dict(os.environ, {"PANTRY_AGENT_MCP_URL": "http://recipes.example.org/mcp"}), \
+                patch.object(adapter, "provider") as get_provider:
+            with self.assertRaisesRegex(KitchenError, "HTTPS"):
+                await adapter.ask_recipe_agent("找豆腐食譜")
+            get_provider.assert_not_called()
+
+        with patch.dict(os.environ, {"PANTRY_AGENT_MCP_URL": ""}), \
+                patch.object(adapter, "provider", return_value=None):
+            with self.assertRaisesRegex(KitchenError, "Azure 或 Ollama"):
+                await adapter.ask_recipe_agent("找豆腐食譜")
 
     def test_server_encodes_browser_recovery_as_valid_application_data(self):
         server = load_recipe_server()

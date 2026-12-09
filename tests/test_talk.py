@@ -1,5 +1,6 @@
 import unittest
 
+from kitchen import KitchenError
 from talk import recognize_options
 
 
@@ -10,6 +11,29 @@ class DinnerConversationTests(unittest.TestCase):
                 options = recognize_options(cue + "雞蛋和花生")
                 self.assertEqual(options["excludes"], ["雞蛋", "花生"])
                 self.assertEqual(options["focus"], "")
+
+    def test_allergy_language_is_applied_as_an_exclusion(self):
+        for message in ("我對雞蛋過敏，今晚不要買", "雞蛋會過敏", "家人對於蛋有過敏反應", "不能吃蛋", "避開雞蛋"):
+            with self.subTest(message=message):
+                self.assertEqual(recognize_options(message)["excludes"], ["雞蛋"])
+        for message in ("我對雞蛋、花生過敏", "雞蛋跟花生會過敏", "我對雞蛋, 花生過敏"):
+            with self.subTest(message=message):
+                self.assertEqual(recognize_options(message)["excludes"], ["雞蛋", "花生"])
+        self.assertEqual(recognize_options("對雞蛋不會過敏，對花生會過敏")["excludes"], ["花生"])
+
+    def test_counts_are_validated_as_complete_numbers(self):
+        for message in ("我要12人份", "我要十二人份", "改成2.5人份", "-1人份", "半份", "1,002人"):
+            with self.subTest(message=message), self.assertRaisesRegex(KitchenError, "1–8 人"):
+                recognize_options(message)
+        for message in ("最多補買12種", "補買五十種"):
+            with self.subTest(message=message), self.assertRaisesRegex(KitchenError, "0–5 種"):
+                recognize_options(message)
+        self.assertEqual(recognize_options("八位，最多補買五種")["servings"], 8)
+
+    def test_the_visible_starter_question_uses_only_available_stock(self):
+        for message in ("只用家裡有的食材，能煮什麼？", "今晚只用冰箱的東西", "只用現有材料"):
+            with self.subTest(message=message):
+                self.assertEqual(recognize_options(message, {"max_buy":3})["max_buy"], 0)
 
     def test_explicit_dinner_phrases_choose_beef(self):
         for message in ("今晚兩人吃，想用牛肉", "想吃牛肉", "用牛肉做晚餐",
@@ -60,6 +84,13 @@ class DinnerConversationTests(unittest.TestCase):
                 cleared = recognize_options(clear_focus + "，取消忌口", previous)
                 self.assertEqual(cleared, {**previous, "focus": "", "excludes": []})
         self.assertEqual(previous["excludes"], ["雞蛋"])
+
+    def test_family_recipe_is_kept_for_portions_and_cleared_by_new_focus(self):
+        previous = {"recipe_id": "tomato-tofu", "focus": ""}
+        self.assertEqual(recognize_options("改成三人份", previous)["recipe_id"], "tomato-tofu")
+        fresh = recognize_options("改用牛肉", previous)
+        self.assertNotIn("recipe_id", fresh)
+        self.assertEqual(fresh["focus"], "牛肉")
 
 
 if __name__ == "__main__":
