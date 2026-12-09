@@ -42,13 +42,11 @@ def main() -> None:
     os.environ["PANTRY_DB"] = str((database if database.is_absolute() else ROOT / database).resolve())
     os.chdir(ROOT)
     try:
-        ready = start(args.mcp_port, timeout=12).get("ready")
-    except Exception:
-        ready = False
-    if not ready:
+        start(args.mcp_port, timeout=12)
+    except Exception as error:
         # The recipe adapters use their direct provider when the local service is unavailable.
         os.environ.pop("PANTRY_RECIPE_MCP_URL", None)
-        print("本機食譜 MCP 暫時無法啟動，網頁會使用可用的查詢來源。", file=sys.stderr)
+        print(f"本機食譜 MCP 暫時無法啟動（{error}）。網頁會使用可用的查詢來源。", file=sys.stderr)
 
     import web_demo
     sys.argv = ["web_demo.py", "--maf", "--port", str(args.port)]

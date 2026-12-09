@@ -1818,6 +1818,7 @@ $("#recipe-agent-form").addEventListener("submit", event => {
       const tools = Array.isArray(result.tools_used) ? result.tools_used.filter(name => typeof name === "string" && name) : [];
       const transport = result.transport || (tools.length ? "MCP" : "");
       output.innerHTML = '<p class="recipe-agent-answer">' + recipeAgentAnswer(result.text) + '</p>'
+        + (result.mcp_fallback ? '<p class="meta">遠端食譜服務暫時無法使用，這次已透過本機 MCP 查詢。</p>' : '')
         + (transport ? '<p class="meta">' + safe([transport, ...tools].join(' · ')) + '</p>' : '')
         + recipeAgentTrace(result);
     } catch (error) {

@@ -2,5 +2,7 @@ agent-framework-core==1.18.0
 agent-framework-openai==1.14.3
 agent-framework-ollama==1.0.0b260813
 agent-framework-devui==1.0.0b260910
+# This MAF release still imports LoggingHandler, which SDK 1.46 removes.
+opentelemetry-sdk==1.45.0
 mcp==1.30.0
 python-dotenv>=1.2,<2

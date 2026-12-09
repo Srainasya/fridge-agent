@@ -12,7 +12,7 @@ from kitchen import ROOT, KitchenError
 
 load_dotenv(ROOT / ".env")
 server = FastMCP("Public Recipe Search", host="127.0.0.1",
-                 port=int(os.getenv("PANTRY_MCP_PORT", "8765")), json_response=True)
+                 port=int(os.getenv("PANTRY_MCP_PORT", "8765")), json_response=True, stateless_http=True)
 
 
 @server.tool()

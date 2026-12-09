@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import socket
 import tempfile
 import webbrowser
 from http import HTTPStatus
@@ -50,6 +51,13 @@ TRACED_ACTIONS = {"/api/demo-receipt", "/api/receipt", "/api/add", "/api/receipt
 
 
 class DemoServer(ThreadingHTTPServer):
+    allow_reuse_address = not hasattr(socket, "SO_EXCLUSIVEADDRUSE")
+
+    def server_bind(self) -> None:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
     def __init__(self, port: int, kitchen: Kitchen, use_maf: bool, demo: bool = False):
         self.kitchen = kitchen
         self.use_maf = use_maf
@@ -507,7 +515,11 @@ def main() -> None:
     kitchen.setup(seed=args.demo)
     url = f"http://127.0.0.1:{args.port}"
     try:
-        with DemoServer(args.port, kitchen, args.maf, args.demo) as server, ExitStack() as services:
+        try:
+            server = DemoServer(args.port, kitchen, args.maf, args.demo)
+        except OSError as error:
+            parser.exit(1, f"無法啟動 {url}（{error}）。如果冰箱開飯已在執行，可直接使用該網址。\n")
+        with server, ExitStack() as services:
             if args.maf:
                 try:
                     from devui_demo import local_devui

@@ -46,6 +46,11 @@ class WebFeatureTests(unittest.TestCase):
         with self.request(path, body) as response:
             return json.loads(response.read())
 
+    def test_web_listener_rejects_a_second_instance_on_the_same_port(self):
+        with self.assertRaises(OSError):
+            with DemoServer(self.server.server_port, self.fridge, False):
+                self.fail("A duplicate web listener was created.")
+
     def test_public_recipe_browser_recovery_contract_and_assets(self):
         with patch('recipe_api.lookup', side_effect=PublicRecipeConnectionError('temporary fixture', '53329')):
             result = self.payload('/api/details', {'meal_id': '53329'})

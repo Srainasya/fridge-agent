@@ -205,14 +205,38 @@ def provider(vision: bool = False):
     raise KitchenError("PANTRY_LLM 請設為 demo、azure 或 ollama。")
 
 
+class RecipeMCPUnavailable(KitchenError):
+    """The configured MCP route could not provide usable tool access."""
+
+
 async def ask_recipe_agent(message: str) -> dict:
-    """Look up public recipes with model-selected tools and no household context."""
+    """Prefer the configured MCP and use the local service if it is unavailable."""
     if not isinstance(message, str) or not 1 <= len(query := message.strip()) <= 400:
         raise KitchenError("請輸入 1 到 400 字的公開食譜問題。")
-    url = os.getenv("PANTRY_AGENT_MCP_URL", "").strip() or os.getenv("PANTRY_RECIPE_MCP_URL", "").strip()
+    local_url = os.getenv("PANTRY_RECIPE_MCP_URL", "").strip()
+    url = os.getenv("PANTRY_AGENT_MCP_URL", "").strip() or local_url
     if not url:
         raise KitchenError("請先設定公開食譜 MCP 的網址，或使用原有食譜查詢。")
+    try:
+        async with asyncio.timeout(110):
+            try:
+                return await _ask_recipe_mcp(query, url)
+            except RecipeMCPUnavailable:
+                if url == local_url or not _local_recipe_mcp(local_url):
+                    raise
+                logging.getLogger(__name__).info("Recipe agent switched to its local MCP")
+                try:
+                    answer = await _ask_recipe_mcp(query, local_url)
+                except RecipeMCPUnavailable as error:
+                    raise KitchenError("遠端和本機食譜 MCP 都暫時無法使用。可以先用食材搜尋。") from error
+                return {**answer, "mcp_fallback": True}
+    except TimeoutError as error:
+        raise KitchenError("這次 AI 食譜查詢逾時。可以重試，或先用食材搜尋。") from error
+
+
+async def _ask_recipe_mcp(query: str, url: str) -> dict:
     is_local = _local_recipe_mcp(url)
+    service = "本機食譜 MCP" if is_local else "遠端食譜 MCP"
     try:
         target = urlsplit(url)
         port = target.port
@@ -269,17 +293,21 @@ async def ask_recipe_agent(message: str) -> dict:
                 "依照需求選擇要列出幾道菜，避免補寫工具未提供的食材或步驟。"
                 "有來源網址時一併列出。缺少查詢條件或查不到資料時直接說明。"
             ),
-        ) as agent:
-            async with _recipe_mcp(tool_names, url) as server:
-                if not server.functions:
-                    raise KitchenError("這個 MCP 服務沒有提供可用的公開食譜工具。")
-                answer = await asyncio.wait_for(
-                    agent.run(query, tools=server, options=model_run_options(360)), timeout=90)
+        ) as agent, AsyncExitStack() as connections:
+            try:
+                async with asyncio.timeout(15):
+                    server = await connections.enter_async_context(_recipe_mcp(tool_names, url))
+            except Exception as error:
+                logging.getLogger(__name__).warning("%s connection failed: %s", service, type(error).__name__)
+                raise RecipeMCPUnavailable(f"{service}暫時無法連線。可以先用食材搜尋。") from error
+            if not server.functions:
+                raise RecipeMCPUnavailable(f"{service}沒有提供可用的公開食譜工具。")
+            answer = await agent.run(query, tools=server, options=model_run_options(360))
     except KitchenError:
         raise
     except Exception as error:
-        logging.getLogger(__name__).warning("Recipe MCP agent failed: %s", type(error).__name__)
-        raise KitchenError("公開食譜助理暫時無法使用。可以改用原有食譜查詢。") from error
+        logging.getLogger(__name__).warning("Recipe assistant model failed: %s", type(error).__name__)
+        raise KitchenError("AI 食譜助理的模型暫時無法回覆。可以重試，或先用食材搜尋。") from error
 
     contents = [item for response_message in answer.messages for item in response_message.contents]
     completed = {item.call_id for item in contents if item.type == "function_result" and not item.exception}
@@ -292,6 +320,10 @@ async def ask_recipe_agent(message: str) -> dict:
             call["sent_arguments"] = sent_arguments[item.call_id]
         calls.append(call)
     tools_used = list(dict.fromkeys(call["name"] for call in calls))
+    failed = {item.call_id for item in contents if item.type == "function_result" and item.exception}
+    if not tools_used and any(item.type == "function_call" and item.name in tool_names and item.call_id in failed
+                              for item in contents):
+        raise RecipeMCPUnavailable(f"{service}暫時沒有取得工具結果。可以先用食材搜尋。")
     transport = ("本機 HTTP MCP" if is_local else "遠端 HTTP MCP") if tools_used else "未取得 MCP 工具結果"
     if not (text := answer.text.strip()):
         raise KitchenError("公開食譜助理沒有回覆。可以改用原有食譜查詢。")

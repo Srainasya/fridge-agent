@@ -281,6 +281,64 @@ class McpAdapterTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(KitchenError, "Azure 或 Ollama"):
                 await adapter.ask_recipe_agent("找豆腐食譜")
 
+    async def test_recipe_agent_uses_local_mcp_when_remote_connection_fails(self):
+        adapter = self.adapter
+        local_url = "http://127.0.0.1:8765/mcp"
+        seen = []
+        local = SimpleNamespace(functions=[object()])
+        result = SimpleNamespace(text="可以做番茄炒蛋", messages=[SimpleNamespace(contents=[
+            SimpleNamespace(type="function_call", name="find_public_recipes", call_id="local-recipe",
+                            parse_arguments=Mock(return_value={"ingredient_name": "番茄"})),
+            SimpleNamespace(type="function_result", call_id="local-recipe", exception=None),
+        ])])
+        agent_context = MagicMock()
+        agent_context.__aenter__ = AsyncMock(return_value=SimpleNamespace(run=AsyncMock(return_value=result)))
+        agent_context.__aexit__ = AsyncMock(return_value=False)
+
+        @asynccontextmanager
+        async def connect(tools, url):
+            seen.append((tools, url))
+            if url != local_url:
+                raise TimeoutError("remote MCP fixture")
+            yield local
+
+        framework = SimpleNamespace(function_middleware=lambda function: function)
+        with (patch.dict(os.environ, {"PANTRY_AGENT_MCP_URL": adapter.PIPEWORX_RECIPE_MCP_URL,
+                                    "PANTRY_RECIPE_MCP_URL": local_url, "PANTRY_MCP_PORT": "8765"}),
+              patch.dict("sys.modules", {"agent_framework": framework}),
+              patch.object(adapter, "Agent", return_value=agent_context),
+              patch.object(adapter, "_recipe_mcp", new=connect),
+              patch.object(adapter, "provider", return_value=object())):
+            answer = await adapter.ask_recipe_agent("找番茄料理兩人份")
+
+        self.assertEqual([url for _, url in seen], [adapter.PIPEWORX_RECIPE_MCP_URL, local_url])
+        self.assertEqual(answer["transport"], "本機 HTTP MCP")
+        self.assertEqual(answer["tools_used"], ["find_public_recipes"])
+        self.assertTrue(answer["mcp_fallback"])
+
+    async def test_recipe_agent_reports_model_failure_without_retrying_it_through_mcp(self):
+        adapter = self.adapter
+        local = "http://127.0.0.1:8765/mcp"
+        seen = []
+
+        @asynccontextmanager
+        async def connect(_tools, url):
+            seen.append(url)
+            yield SimpleNamespace(functions=[object()])
+
+        model = SimpleNamespace(run=AsyncMock(side_effect=RuntimeError("model fixture")))
+        agent = MagicMock()
+        agent.__aenter__ = AsyncMock(return_value=model)
+        agent.__aexit__ = AsyncMock(return_value=False)
+        with (patch.dict(os.environ, {"PANTRY_AGENT_MCP_URL": "https://recipes.example.org/mcp",
+                                    "PANTRY_RECIPE_MCP_URL": local, "PANTRY_MCP_PORT": "8765"}),
+              patch.object(adapter, "Agent", return_value=agent),
+              patch.object(adapter, "_recipe_mcp", new=connect),
+              patch.object(adapter, "provider", return_value=object())):
+            with self.assertRaisesRegex(KitchenError, "模型暫時無法回覆"):
+                await adapter.ask_recipe_agent("找番茄料理兩人份")
+        self.assertEqual(seen, ["https://recipes.example.org/mcp"])
+
     def test_server_encodes_browser_recovery_as_valid_application_data(self):
         server = load_recipe_server()
         error = recipe_api.PublicRecipeConnectionError("temporary fixture", "52912")

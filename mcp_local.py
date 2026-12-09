@@ -56,7 +56,10 @@ async def _probe(port: int) -> dict:
 
 
 def check(port: int) -> dict:
-    return asyncio.run(asyncio.wait_for(_probe(port), timeout=5))
+    try:
+        return asyncio.run(asyncio.wait_for(_probe(port), timeout=5))
+    except TimeoutError as error:
+        raise RuntimeError(f"本機食譜 MCP 連接埠 {port} 的工具握手在 5 秒內未完成。") from error
 
 
 def _listening(port: int) -> bool:
