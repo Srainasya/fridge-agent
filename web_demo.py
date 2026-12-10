@@ -372,6 +372,21 @@ class Handler(BaseHTTPRequestHandler):
             result = kitchen.cook(request.get("recipe_id"), request.get("options", {}), action_id=action_id)
         elif path == "/api/undo":
             result = kitchen.undo_cook(request.get("event_id", ""), action_id=action_id)
+        
+        elif path == "/api/recipe-translate":
+            from recipe_translation import translate_recipe_text
+
+            text = request.get("text", "")
+
+            if not isinstance(text, str) or len(text) > 12000:
+                raise KitchenError("翻譯內容格式有誤")
+
+            translated = asyncio.run(
+                translate_recipe_text(text)
+            )
+
+            result = {"translated": translated}
+
         elif path == "/api/discover":
             selected = request.get("ingredient", "豆腐")
             provider = request.get("provider")
