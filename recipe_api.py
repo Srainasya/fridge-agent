@@ -5,6 +5,7 @@ import json
 import os
 import re
 import logging
+import asyncio
 from copy import deepcopy
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -14,6 +15,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from ssl import SSLError
+from concurrent.futures import ThreadPoolExecutor
 
 from kitchen import INGREDIENTS, KitchenError, family_recipes, ingredient
 from public_recipe_plan import translations
@@ -112,11 +114,36 @@ def search_term(selected: str) -> str | None:
                  if label.casefold() == selected.casefold() and re.fullmatch(r"[a-z][a-z -]{1,50}", name)), None)
 
 
+
 def _search_themealdb(selected: str) -> dict:
     selected = ingredient(selected)
     term = search_term(selected)
+
     if not term:
-        return _fallback(selected, f"「{selected}」尚未設定公開食譜的搜尋名稱。", code="unsupported_query")
+        try:
+            from recipe_translation import translate_search_term
+
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                term = executor.submit(
+                    lambda: asyncio.run(
+                        translate_search_term(selected)
+                    )
+                ).result()
+            term = term.strip().lower().replace(" ", "_")
+
+            if not re.fullmatch(r"[a-z][a-z_-]{0,79}", term):
+                raise ValueError("Invalid translated search term")
+
+            print(f"[AI Translation] {selected} -> {term}")
+
+        except Exception as error:
+            print(f"[AI Translation Error] {error}")
+            return _fallback(
+                selected,
+                "AI 搜尋詞翻譯失敗，請稍後再試。",
+                code="translation_failed"
+            )
+
     try:
         response = fetch("filter", i=term)
         if "meals" not in response:
