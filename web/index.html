@@ -8,6 +8,7 @@
   <script src="/recipe_browser.js" defer></script>
   <script src="/recipe_locale.js" defer></script>
   <script src="/app.js" defer></script>
+  <script src="/food_decider.js" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -20,6 +21,7 @@
           <a id="nav-fridge" href="#fridge" aria-current="page">晚餐對話</a>
           <a id="nav-inventory" href="#inventory">我的食材</a>
           <a id="nav-recipes" href="#recipes">食譜</a>
+          <a id="nav-weather" href="#weather">選擇障礙</a>
           <a id="nav-calendar" href="#calendar">日曆與紀錄</a>
         </nav>
       </div>
@@ -32,6 +34,7 @@
       <a href="#fridge" aria-current="page">晚餐對話</a>
       <a href="#inventory">我的食材</a>
       <a href="#recipes">食譜</a>
+      <a href="#weather">選擇障礙</a>
       <a href="#calendar">日曆與紀錄</a>
     </nav>
     <div id="fridge" class="workview">
@@ -42,6 +45,7 @@
       <section class="planner" aria-labelledby="planner-title">
         <h2 id="planner-title" class="visually-hidden">晚餐小幫手</h2>
         <div class="planner-conversation">
+          <div class="chat-actions new-chat-actions"><label for="dinner-history">歷史對話</label><select id="dinner-history"><option value="">選擇舊對話</option></select><button id="new-dinner-chat" class="secondary" type="button">＋ 新對話</button></div>
           <div id="planner-chat-feed" class="chat-feed" tabindex="0" role="region" aria-label="晚餐對話內容">
             <div id="planner-messages" class="chat-messages" role="log" aria-label="對話紀錄" aria-live="polite" aria-relevant="additions text">
               <article class="chat-message chat-assistant">
@@ -57,7 +61,7 @@
           </div>
           <form id="ask-form" class="chat-composer">
             <label for="ask">傳訊息給晚餐小幫手</label>
-            <textarea id="ask" rows="2" placeholder="例如：兩人吃，想用豆腐" maxlength="400" aria-describedby="chat-keyboard-hint" enterkeyhint="send" required></textarea>
+            <textarea id="ask" rows="2" placeholder="例如：想用豆腐，只看私房食譜" maxlength="400" aria-describedby="chat-keyboard-hint" enterkeyhint="send" required></textarea>
             <div class="composer-footer"><small id="chat-keyboard-hint">Enter 傳送 · Shift + Enter 換行</small><button id="send-ask" class="primary" type="submit">傳送</button></div>
           </form>
           <div id="chat-starters" class="chat-starters" role="group" aria-label="快速填入晚餐需求">
@@ -74,7 +78,7 @@
           <details id="planner-options" class="planner-options">
             <summary>調整晚餐條件</summary>
             <form id="plan-form" class="plan-form">
-              <label>幾人吃<input id="servings" name="servings" type="number" min="1" max="8" value="2" required></label>
+              <label>幾人吃<input id="servings" name="servings" type="number" min="1" max="8" value="1" required></label>
               <label>最多補買幾種<input id="max-buy" name="max_buy" type="number" min="0" max="5" value="1" required></label>
               <label>想用的食材<select id="focus" name="focus"><option value="">不限</option></select></label>
               <label class="exclusion">不吃什麼<input id="excludes" name="excludes" placeholder="例如 雞蛋、花生"></label>
@@ -117,6 +121,15 @@
           <div><dt>有庫存的食材</dt><dd><strong id="available-count">—</strong> 種</dd></div>
           <div><dt>三天內到期</dt><dd><strong id="urgent-count">—</strong> 批</dd></div>
         </dl>
+        <div id="restock-banner" class="plan-note expired-banner restock-banner" role="status" aria-live="polite" hidden></div>
+        <details id="staple-settings" class="stock-filters">
+          <summary>常備食材補貨提醒</summary>
+          <p class="meta">固定追蹤白飯、雞蛋和食用油。可調整最低庫存量；未過期庫存低於門檻時會提醒補貨。</p>
+          <div id="staple-rows" class="staple-rows"></div>
+          <div class="staple-actions">
+            <button id="save-staples" class="primary" type="button">儲存補貨門檻</button>
+          </div>
+        </details>
         <details class="stock-filters" id="stock-filters">
           <summary>篩選與排序 <span id="filter-count" class="filter-count"></span></summary>
           <div class="filter-grid">
@@ -127,6 +140,7 @@
             <button id="reset-filters" class="text-button" type="button">清除篩選</button>
           </div>
         </details>
+        <div id="expired-banner" class="plan-note expired-banner" role="status" aria-live="polite" hidden></div>
         <p id="stock-count" class="stock-count" aria-live="polite"></p>
         <div id="stock" class="stock" tabindex="0" role="region" aria-label="冰箱食材清單" aria-live="polite"></div>
         <details><summary>最近的庫存紀錄</summary><div id="journal"></div></details>
@@ -168,6 +182,41 @@
           </form>
           <div id="recipe-agent-results" aria-live="polite"></div>
         </details>
+      </section>
+    </div>
+    <div id="weather" class="workview" hidden>
+      <section class="hero" aria-labelledby="weather-title">
+        <h1 id="weather-title" tabindex="-1">選擇障礙</h1>
+        <p>看看今天的天氣，再決定要吃什麼。</p>
+      </section>
+      <section class="food-decider-panel" aria-label="依天氣找食物">
+        <form id="food-decider-form" class="food-decider-form">
+          <label for="food-decider-location">地區
+            <input id="food-decider-location" name="location" type="text" placeholder="例如 台北市" maxlength="60" required>
+          </label>
+          <label for="food-decider-category">食物類別
+            <select id="food-decider-category" name="category">
+              <option value="breakfast">早餐</option>
+              <option value="lunch">午餐</option>
+              <option value="dinner">晚餐</option>
+              <option value="dessert">甜點</option>
+              <option value="snack">點心</option>
+              <option value="drink">飲料</option>
+            </select>
+          </label>
+          <button id="food-decider-submit" class="primary" type="submit">查天氣並推薦</button>
+        </form>
+        <p id="food-decider-status" class="meta food-decider-feedback" role="status"></p>
+        <p id="food-decider-error" class="inline-error food-decider-feedback" role="alert"></p>
+        <div id="food-decider-results" aria-live="polite" hidden>
+          <div class="food-decider-weather">
+            <h2 id="food-weather-location"></h2>
+            <p id="food-weather-conditions"></p>
+            <p id="food-weather-details" class="meta"></p>
+          </div>
+          <h2 id="food-decider-suggestions" class="food-decider-suggestions"></h2>
+          <ul id="food-decider-list" class="food-decider-list" role="list" aria-labelledby="food-decider-suggestions"></ul>
+        </div>
       </section>
     </div>
     <section id="calendar" class="activity-card" aria-labelledby="calendar-title" hidden>

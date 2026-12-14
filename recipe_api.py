@@ -5,6 +5,7 @@ import json
 import os
 import re
 import logging
+import asyncio
 from copy import deepcopy
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -14,6 +15,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from ssl import SSLError
+from concurrent.futures import ThreadPoolExecutor
 
 from kitchen import INGREDIENTS, KitchenError, family_recipes, ingredient
 from public_recipe_plan import translations
@@ -112,11 +114,25 @@ def search_term(selected: str) -> str | None:
                  if label.casefold() == selected.casefold() and re.fullmatch(r"[a-z][a-z -]{1,50}", name)), None)
 
 
+
 def _search_themealdb(selected: str) -> dict:
     selected = ingredient(selected)
     term = search_term(selected)
+
     if not term:
-        return _fallback(selected, f"「{selected}」尚未設定公開食譜的搜尋名稱。", code="unsupported_query")
+        if os.getenv("PANTRY_LLM", "demo").strip().lower() in {"azure", "ollama"}:
+            from recipe_translation import translate_search_term
+
+            try:
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    term = executor.submit(lambda: asyncio.run(translate_search_term(selected))).result()
+            except Exception as error:
+                logging.getLogger(__name__).warning("Recipe search translation failed: %s", type(error).__name__)
+                return _fallback(selected, "暫時無法向服務確認這項食材。", code="translation_failed")
+        term = "_".join(term.lower().split()) if term else ""
+        if not re.fullmatch(r"[a-z][a-z_-]{0,79}", term):
+            return _fallback(selected, f"目前無法辨識食材「{selected}」。", code="unsupported_query")
+
     try:
         response = fetch("filter", i=term)
         if "meals" not in response:
@@ -151,8 +167,6 @@ def _search_themealdb(selected: str) -> dict:
             summaries.append({"id": meal_id, "name": name.strip()[:120],
                               "url": f"https://www.themealdb.com/meal/{meal_id}",
                               "source": NAME})
-            if len(summaries) == 12:
-                break
         if not summaries:
             return _fallback(selected, "TheMealDB 回傳資料缺少有效的食譜名稱或編號，請稍後重試。", code="invalid_response")
         return {"query": selected, "source": NAME, "provider": "themealdb", "live": True,
@@ -160,7 +174,7 @@ def _search_themealdb(selected: str) -> dict:
                 "search_term": term.replace("_", " "), "total": len(raw),
                 "search_mode": search_mode,
                 "message": "依菜名補充搜尋，請在食譜中核對實際食材。" if search_mode == "recipe_name" else "",
-                "matches_query": True, "results": summaries,
+                "matches_query": True, "results": summaries[:12], "additional_results": summaries[12:],
                 "retrieved": datetime.now().astimezone().isoformat(timespec="minutes")}
     except HTTPError as error:
         code = "auth" if error.code in (401, 403) else "quota" if error.code in (402, 429) else "service"
@@ -277,7 +291,11 @@ def cached_search(selected: str, provider: str | None = None) -> dict:
     term = INGREDIENTS.get(selected, {}).get("api") or SEARCH_TERMS.get(selected.casefold())
     params = {"ingredient": term} if term else None
     entry = _read_cache("search", params) if params else None
-    if entry and recipe_cache.now() - entry["stored_at"] <= SEARCH_FRESH:
+    # Refresh older truncated search caches so dinner continuation can reach
+    # the remaining recipes without changing the normal twelve-card display.
+    legacy_truncated = bool(entry and "additional_results" not in entry["payload"]
+                            and entry["payload"].get("total", 0) > len(entry["payload"].get("results", [])))
+    if entry and not legacy_truncated and recipe_cache.now() - entry["stored_at"] <= SEARCH_FRESH:
         return _cached_result(entry, "fresh", selected)
     result = _live_result(search(selected, chosen))
     if result.get("live"):

@@ -4,7 +4,7 @@
 
 - 專題中文名稱為「冰箱開飯」。
 - GitHub 儲存庫名稱使用 `fridge-agent`。
-- 已確認 GitHub 儲存庫為 `xieyanjia/fridge-agent`，網址為 https://github.com/xieyanjia/fridge-agent ，存取設定為私人。
+- 已確認 GitHub 儲存庫為 `Srainasya/fridge-agent`，網址為 https://github.com/Srainasya/fridge-agent。
 - 現有本機專案資料夾為 `fridge_agent`。在這個資料夾繼續開發。
 - 使用者要求 GitHub Connector 僅選取本專題儲存庫。後續 GitHub 寫入以 `fridge-agent` 為目標，先核對遠端擁有者與網址。
 

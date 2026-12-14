@@ -7,7 +7,8 @@ from unittest.mock import patch
 from urllib.error import URLError
 
 import recipe_api
-from kitchen import DATA, Kitchen, KitchenError, demo_receipt, normalize_row, receipt_hash, rows_from_csv, shopping_csv
+from kitchen import (DATA, Kitchen, KitchenError, demo_receipt, normalize_row, plan_menus, plan_options,
+                     receipt_hash, rows_from_csv, shopping_csv)
 from talk import recognize_options
 from web_demo import preview_bytes
 
@@ -69,6 +70,73 @@ class FridgeTests(unittest.TestCase):
         self.assertEqual(self.total_tofu(), 420)
         with self.assertRaises(KitchenError):
             self.fridge.undo_cook(cooked["id"], action_id="undo-2")
+
+    def test_expired_lots_are_archived_atomically_and_can_be_restored(self):
+        fridge = Kitchen(Path(self.tmp.name) / "expired.sqlite3")
+        fridge.setup(today=self.day)
+        fridge.add([
+            {"name": "豆腐", "quantity": 100, "unit": "g", "expiry": "2026-11-30"},
+            {"name": "番茄", "quantity": 200, "unit": "g", "expiry": "2026-11-29"},
+            {"name": "牛肉", "quantity": 300, "unit": "g", "expiry": "2026-12-01"},
+        ], action_id="expired-stock-add-01")
+        expired = [lot for lot in fridge.state(today=self.day)["lots"] if lot["days"] < 0]
+        result = fridge.delete_expired_lots(
+            [{"lot_id": lot["id"], "expected_revision": lot["revision"]} for lot in expired],
+            action_id="expired-cleanup-01", today=self.day,
+        )
+        self.assertEqual(len(result["items"]), 2)
+        self.assertEqual([lot["name"] for lot in fridge.state(today=self.day)["lots"]], ["牛肉"])
+        self.assertTrue(fridge.delete_expired_lots(
+            [{"lot_id": lot["id"], "expected_revision": lot["revision"]} for lot in expired],
+            action_id="expired-cleanup-01", today=self.day,
+        )["replayed"])
+        tofu_event = next(item for item in result["items"] if item["items"][0]["name"] == "豆腐")
+        fridge.undo_inventory(tofu_event["id"], action_id="restore-expired-01")
+        restored = fridge.state(today=self.day)["lots"]
+        self.assertEqual({lot["name"] for lot in restored}, {"豆腐", "牛肉"})
+        with self.assertRaisesRegex(KitchenError, "已移除"):
+            fridge.delete_expired_lots(
+                [{"lot_id": next(lot for lot in expired if lot["name"] == "番茄")["id"],
+                  "expected_revision": next(lot for lot in expired if lot["name"] == "番茄")["revision"]}],
+                action_id="expired-cleanup-02", today=self.day,
+            )
+
+    def test_cook_can_use_small_remainder_and_undo_restores_the_whole_lot(self):
+        fridge = Kitchen(Path(self.tmp.name) / "remainder.sqlite3")
+        fridge.setup(today=self.day)
+        fridge.add([{"name": "豆腐", "quantity": 320, "unit": "g"}], action_id="remainder-stock-01")
+        lot_id = fridge.state(today=self.day)["lots"][0]["id"]
+        recipe = {"id": "test-tofu", "name": "測試豆腐", "ingredients": {"豆腐": 300},
+                  "units": {"豆腐": "g"}, "servings": 2, "minutes": 10, "steps": ["完成。"]}
+        with (patch("kitchen.family_recipes", return_value=[recipe]),
+              patch("kitchen.fallback_catalog", return_value=[recipe])):
+            menu = fridge.plan({"servings": 2, "max_buy": 0, "excludes": []}, self.day)["matched"][0]
+            self.assertEqual(menu["leftovers"], [
+                {"name": "豆腐", "lot_id": lot_id, "units": 20_000, "quantity": 20, "unit": "g"}
+            ])
+            cooked = fridge.cook("test-tofu", {"servings": 2, "use_remainders": [lot_id]},
+                                 action_id="remainder-cook-01", today=self.day)
+            self.assertEqual(cooked["leftover_used"][0]["quantity"], 20)
+            self.assertEqual(fridge.state(today=self.day)["lots"], [])
+            fridge.undo_cook(cooked["id"], action_id="remainder-undo-01")
+        self.assertEqual(fridge.state(today=self.day)["lots"][0]["quantity"], 320)
+
+    def test_recommendations_prioritize_soon_to_expire_stock_without_focus(self):
+        recipes = [
+            {"id": "urgent-tofu", "name": "即期豆腐", "ingredients": {"豆腐": 100},
+             "units": {"豆腐": "g"}, "servings": 2, "minutes": 30, "steps": ["完成。"]},
+            {"id": "stable-beef", "name": "一般牛肉", "ingredients": {"牛肉": 100},
+             "units": {"牛肉": "g"}, "servings": 2, "minutes": 10, "steps": ["完成。"]},
+        ]
+        lots = [
+            {"id": 1, "name": "豆腐", "quantity": 100_000, "unit": "g", "expiry": "2026-12-02"},
+            {"id": 2, "name": "牛肉", "quantity": 100_000, "unit": "g", "expiry": None},
+        ]
+        plan = plan_menus(lots, plan_options({"servings": 2, "max_buy": 0}), self.day, recipes)
+        self.assertEqual(plan["matched"][0]["id"], "urgent-tofu")
+        focused = plan_menus(lots, plan_options({"servings": 2, "max_buy": 0, "focus": "牛肉"}),
+                             self.day, recipes)
+        self.assertEqual(focused["matched"][0]["id"], "stable-beef")
 
     def test_concurrent_confirmation_allocates_stock_once(self):
         self.add_sample()
@@ -153,6 +221,43 @@ class FridgeTests(unittest.TestCase):
         self.fridge.save_excludes(["蛋", "花生", "雞蛋"])
         reopened = Kitchen(self.fridge.path)
         self.assertEqual(reopened.state(today=self.day)["excludes"], ["雞蛋", "花生"])
+
+    def test_staple_thresholds_persist_and_only_count_unexpired_matching_stock(self):
+        fridge = Kitchen(Path(self.tmp.name) / "staples.sqlite3")
+        fridge.setup(today=self.day)
+        self.assertEqual(fridge.state(today=self.day)["staples"], [
+            {"name": "白飯", "quantity": 500, "unit": "g", "stock_quantity": 0, "needed": 500},
+            {"name": "雞蛋", "quantity": 6, "unit": "顆", "stock_quantity": 0, "needed": 6},
+            {"name": "食用油", "quantity": 500, "unit": "mL", "stock_quantity": 0, "needed": 500},
+        ])
+        fridge.add([
+            {"name": "白飯", "quantity": 300, "unit": "g"},
+            {"name": "白飯", "quantity": 100, "unit": "g", "expiry": "2026-11-30"},
+            {"name": "米", "quantity": 1000, "unit": "g"},
+            {"name": "雞蛋", "quantity": 2, "unit": "顆"},
+        ], action_id="staple-stock-add-01")
+        saved = fridge.save_staples([
+            {"name": "白飯", "quantity": 800, "unit": "g"},
+            {"name": "雞蛋", "quantity": 6, "unit": "顆"},
+            {"name": "食用油", "quantity": 1000, "unit": "mL"},
+        ])
+        self.assertEqual(saved, [
+            {"name": "白飯", "quantity": 800, "unit": "g"},
+            {"name": "雞蛋", "quantity": 6, "unit": "顆"},
+            {"name": "食用油", "quantity": 1000, "unit": "mL"},
+        ])
+        reopened = Kitchen(fridge.path)
+        self.assertEqual(reopened.state(today=self.day)["staples"], [
+            {"name": "白飯", "quantity": 800, "unit": "g", "stock_quantity": 300, "needed": 500},
+            {"name": "雞蛋", "quantity": 6, "unit": "顆", "stock_quantity": 2, "needed": 4},
+            {"name": "食用油", "quantity": 1000, "unit": "mL", "stock_quantity": 0, "needed": 1000},
+        ])
+        with self.assertRaisesRegex(KitchenError, "固定為"):
+            fridge.save_staples([
+                {"name": "豆腐", "quantity": 200, "unit": "g"},
+                {"name": "雞蛋", "quantity": 6, "unit": "顆"},
+                {"name": "食用油", "quantity": 1000, "unit": "mL"},
+            ])
 
 
 if __name__ == "__main__":

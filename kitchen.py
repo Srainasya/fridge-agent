@@ -23,6 +23,11 @@ RECIPE_FILE = DATA / "recipes.json"
 INGREDIENTS = json.loads((DATA / "ingredients.json").read_text(encoding="utf-8"))
 LOCATIONS = ("冷藏", "冷凍", "常溫")
 SCALE = 1000
+STAPLE_DEFAULTS = (
+    {"name": "白飯", "quantity": 500 * SCALE, "unit": "g"},
+    {"name": "雞蛋", "quantity": 6 * SCALE, "unit": "顆"},
+    {"name": "食用油", "quantity": 500 * SCALE, "unit": "mL"},
+)
 TAIPEI = timezone(timedelta(hours=8), "Asia/Taipei")
 SEASONINGS = frozenset({"醬油", "食用油", "青蔥", "蒜頭", "鹽", "胡椒", "糖"})
 
@@ -282,6 +287,25 @@ class Kitchen:
                 "SELECT id,kind,detail,time,undone FROM journal ORDER BY rowid DESC LIMIT 12"
             )]
             excludes = conn.execute("SELECT value FROM kitchen_meta WHERE key='excludes'").fetchone()
+            staples = conn.execute("SELECT value FROM kitchen_meta WHERE key='staples'").fetchone()
+        saved_staples = {item["name"]: item for item in json.loads(staples["value"])} if staples else {}
+        configured_staples = [
+            {**default, "quantity": saved_staples.get(default["name"], {}).get("quantity", default["quantity"])}
+            for default in STAPLE_DEFAULTS
+        ]
+        stocked = {}
+        for lot in lots:
+            if not lot["expiry"] or lot["expiry"] >= today.isoformat():
+                key = (lot["name"], lot["unit"])
+                stocked[key] = stocked.get(key, 0) + lot["quantity"]
+        staple_status = []
+        for staple in configured_staples:
+            quantity = staple["quantity"]
+            in_stock = stocked.get((staple["name"], staple["unit"]), 0)
+            staple_status.append({
+                "name": staple["name"], "quantity": public_amount(quantity), "unit": staple["unit"],
+                "stock_quantity": public_amount(in_stock), "needed": public_amount(max(0, quantity - in_stock)),
+            })
         return {
             "today": today.isoformat(),
             "lots": [{**lot, "quantity": public_amount(lot["quantity"]),
@@ -289,6 +313,7 @@ class Kitchen:
                      for lot in lots],
             "history": [{**entry, "detail": json.loads(entry["detail"])} for entry in history],
             "excludes": json.loads(excludes["value"]) if excludes else [],
+            "staples": staple_status,
         }
 
     def snapshot(self) -> list[dict]:
@@ -414,6 +439,43 @@ class Kitchen:
                                  "unit": before["unit"]}]}
             self._save_event(conn, action_id, "delete", detail)
         return {"id": action_id, **detail}
+
+    def delete_expired_lots(self, items: list[dict], *, action_id: str,
+                            today: date | None = None) -> dict:
+        today = today or today_local()
+        if not isinstance(items, list) or not 1 <= len(items) <= 1000:
+            raise KitchenError("請重新整理後再清理過期食材。")
+        if len(action_id) + 1 + len(str(len(items) - 1)) > 64:
+            raise KitchenError("過期批次太多，請分次清理。")
+        with self.connect(write=True) as conn:
+            actions = [f"{action_id}-{index}" for index in range(len(items))]
+            existing = [self._existing(conn, event_id, "delete") for event_id in actions]
+            if all(existing):
+                return {"items": existing, "replayed": True}
+            if any(existing):
+                raise KitchenError("這批過期食材已有部分移除，請重新整理庫存。")
+            lots = []
+            seen = set()
+            for item in items:
+                if not isinstance(item, dict):
+                    raise KitchenError("請重新整理後再清理過期食材。")
+                lot = self._lot_for_change(conn, item.get("lot_id"), item.get("expected_revision"))
+                if lot["id"] in seen or not lot["expiry"] or lot["expiry"] >= today.isoformat():
+                    raise KitchenError("過期食材清單已有變動，請重新整理庫存。")
+                seen.add(lot["id"])
+                lots.append(lot)
+            events = []
+            for event_id, before in zip(actions, lots):
+                conn.execute("UPDATE lots SET archived=1,revision=revision+1 WHERE id=?", (before["id"],))
+                after = dict(conn.execute("SELECT * FROM lots WHERE id=?", (before["id"],)).fetchone())
+                detail = {"title": "移除 " + before["name"], "lot_id": before["id"],
+                          "before": self._public_lot(before), "after": self._public_lot(after),
+                          "lot": self._public_lot(after),
+                          "items": [{"name": before["name"], "quantity": public_amount(before["quantity"]),
+                                     "unit": before["unit"]}]}
+                self._save_event(conn, event_id, "delete", detail)
+                events.append({"id": event_id, **detail})
+        return {"items": events, "replayed": False}
 
     def undo_inventory(self, event_id: str, *, action_id: str) -> dict:
         with self.connect(write=True) as conn:
@@ -556,6 +618,28 @@ class Kitchen:
                          (json.dumps(exclusions, ensure_ascii=False),))
         return exclusions
 
+    def save_staples(self, values: list[dict]) -> list[dict]:
+        if not isinstance(values, list) or len(values) != len(STAPLE_DEFAULTS):
+            raise KitchenError("請為白飯、雞蛋和食用油設定最低庫存量。")
+        staples = {}
+        for value in values:
+            if not isinstance(value, dict):
+                raise KitchenError("請確認固定常備品的最低庫存量。")
+            row = normalize_row({**value, "expiry": "", "location": "冷藏"})
+            staple = next((item for item in STAPLE_DEFAULTS if item["name"] == row["name"]), None)
+            if not staple or staple["unit"] != row["unit"] or row["name"] in staples:
+                raise KitchenError("常備品固定為白飯、雞蛋和食用油。")
+            staples[row["name"]] = {"name": row["name"], "quantity": row["units"], "unit": row["unit"]}
+        if set(staples) != {item["name"] for item in STAPLE_DEFAULTS}:
+            raise KitchenError("請為白飯、雞蛋和食用油設定最低庫存量。")
+        configured = [staples[item["name"]] for item in STAPLE_DEFAULTS]
+        with self.connect(write=True) as conn:
+            conn.execute("INSERT INTO kitchen_meta VALUES ('staples', ?) "
+                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                         (json.dumps(configured, ensure_ascii=False),))
+        return [{"name": row["name"], "quantity": public_amount(row["quantity"]), "unit": row["unit"]}
+                for row in configured]
+
     def plan(self, request: dict, today: date | None = None) -> dict:
         today = today or today_local()
         options = plan_options(request)
@@ -579,9 +663,29 @@ class Kitchen:
             if match["missing"]:
                 names = "、".join(item["name"] for item in match["missing"])
                 raise KitchenError(f"目前庫存不足：{names}。補齊後再確認煮完。")
+            requested_remainders = request.get("use_remainders", [])
+            if not isinstance(requested_remainders, list) or len(requested_remainders) > 100:
+                raise KitchenError("請重新確認要一併用完的剩餘食材。")
+            try:
+                remainder_ids = [int(str(value)) for value in requested_remainders]
+            except (TypeError, ValueError) as error:
+                raise KitchenError("請重新確認要一併用完的剩餘食材。") from error
+            if any(value < 1 for value in remainder_ids) or len(set(remainder_ids)) != len(remainder_ids):
+                raise KitchenError("請重新確認要一併用完的剩餘食材。")
+            remainder_map = {item["lot_id"]: item for item in match["leftovers"]}
+            if not set(remainder_ids).issubset(remainder_map):
+                raise KitchenError("剩餘食材已變動，請重新規劃晚餐後再確認。")
+            for used in match["allocated"]:
+                if used["lot_id"] in remainder_ids:
+                    remainder = remainder_map[used["lot_id"]]
+                    used["units"] += remainder["units"]
+                    used["quantity"] = public_amount(used["units"])
+            remainder_used = [remainder_map[lot_id] for lot_id in remainder_ids]
             detail = {"title": "煮完 " + recipe["name"], "recipe": recipe["name"],
                       "portions": options["servings"], "items": match["needed"],
-                      "lots": match["allocated"]}
+                      "lots": match["allocated"], "leftover_used": [
+                          {key: value for key, value in item.items() if key != "units"}
+                          for item in remainder_used]}
             self._save_event(conn, action_id, "cook", detail)
             for used in match["allocated"]:
                 conn.execute("UPDATE lots SET quantity=quantity-?,revision=revision+1 WHERE id=?",
@@ -630,7 +734,7 @@ def parse_excludes(values: list[str] | str) -> list[str]:
 
 def plan_options(request: dict) -> dict:
     try:
-        servings = int(str(request.get("servings", 2)))
+        servings = int(str(request.get("servings", 1)))
         max_buy = int(str(request.get("max_buy", 1)))
     except (TypeError, ValueError) as error:
         raise KitchenError("人數和補買種數請輸入整數。") from error
@@ -640,13 +744,30 @@ def plan_options(request: dict) -> dict:
     options = {"servings": servings, "max_buy": max_buy,
                "excludes": parse_excludes(request.get("excludes", [])),
                "focus": ""}
-    recipe_id = request.get("recipe_id")
+    source = request.get("recipe_source")
+    if source not in (None, "", "all", "private", "public"):
+        raise KitchenError("請選擇有效的食譜來源。")
+    if source in ("private", "public"):
+        options["recipe_source"] = source
+    recipe_id = request.get("recipe_id") if source != "public" else None
     if recipe_id not in (None, ""):
         if not isinstance(recipe_id, str) or not any(recipe["id"] == recipe_id for recipe in family_recipes()):
             raise KitchenError("請從家庭食譜本選擇食譜。")
         options["recipe_id"] = recipe_id
     elif focus:
         options["focus"] = ingredient(focus)
+    seen = request.get("recommended_ids", [])
+    if isinstance(seen, list):
+        seen = list(dict.fromkeys(value for value in seen if isinstance(value, str) and 0 < len(value) <= 120))[-1000:]
+        if seen:
+            options["recommended_ids"] = seen
+    if request.get("more_recipes") is True:
+        options["more_recipes"] = True
+    for key in ("confirm_missing", "choose_source"):
+        if request.get(key) is True:
+            options[key] = True
+    if request.get("awaiting") in ("missing", "source"):
+        options["awaiting"] = request["awaiting"]
     return options
 
 
@@ -656,7 +777,7 @@ def usable_lots(lots: list[dict], today: str) -> list[dict]:
 
 
 def match_recipe(recipe: dict, lots: list[dict], servings: int, today: date) -> dict:
-    needed, missing, allocated, stock_used, urgent = [], [], [], [], set()
+    needed, missing, allocated, stock_used, urgent, leftovers = [], [], [], [], set(), []
     deadline = (today + timedelta(days=3)).isoformat()
     active = usable_lots(lots, today.isoformat())
     active.sort(key=lambda lot: (lot["expiry"] is None, lot["expiry"] or "", lot["id"]))
@@ -675,6 +796,12 @@ def match_recipe(recipe: dict, lots: list[dict], servings: int, today: date) -> 
             lack -= take
             allocated.append({"name": name, "lot_id": lot["id"], "units": take,
                               "quantity": public_amount(take), "unit": unit, "expiry": lot["expiry"]})
+            remaining = lot["quantity"] - take
+            if remaining > 0 and (
+                    remaining * 10 <= lot["quantity"] or
+                    (unit in ("g", "mL") and remaining < 20 * SCALE)):
+                leftovers.append({"name": name, "lot_id": lot["id"], "units": remaining,
+                                  "quantity": public_amount(remaining), "unit": unit})
             if lot["expiry"] and lot["expiry"] <= deadline:
                 urgent.add(name)
         if lack:
@@ -684,6 +811,7 @@ def match_recipe(recipe: dict, lots: list[dict], servings: int, today: date) -> 
     return {"id": recipe["id"], "name": recipe["name"], "minutes": recipe["minutes"],
             "servings": servings, "steps": recipe["steps"], "needed": needed,
             "missing": missing, "allocated": allocated, "stock_used": stock_used, "urgent": sorted(urgent),
+            "leftovers": leftovers,
             "source": recipe.get("source", "我家的私房菜"), "note": recipe.get("note", ""),
             "family_note": recipe.get("family_note", "")}
 
@@ -699,6 +827,21 @@ def fallback_catalog(selected: str = "") -> list[dict]:
 
 def plan_menus(lots: list[dict], options: dict, today: date, recipes: list[dict]) -> dict:
     excluded = set(options["excludes"])
+    source = options.get("recipe_source")
+    focus = options.get("focus", "")
+    if options.get("awaiting"):
+        return {"options": options, "matched": [], "closest": None, "alternatives": [],
+                "message": (f"冰箱目前沒有可用的「{focus}」。" + (f"私房食譜也沒有符合「{focus}」的料理。" if options.get("choose_source") else "") + "仍想找這個食材的料理嗎？" if options["awaiting"] == "missing"
+                            else f"目前私房食譜沒有符合「{focus}」的料理。你想改看公開食譜，還是使用現有食材做私房菜？"),
+                "decision": options["awaiting"], "needs_discovery": False, "today": today.isoformat()}
+    if source == "public":
+        focus = options["focus"]
+        has_stock = any(lot["name"] not in (excluded | SEASONINGS) for lot in usable_lots(lots, today.isoformat()))
+        return {"options": options, "matched": [], "closest": None, "alternatives": [],
+                "message": "", "needs_discovery": bool(focus not in excluded and (focus or has_stock)),
+                "today": today.isoformat()}
+    if source == "private":
+        recipes = [recipe for recipe in recipes if recipe.get("source", "我家的私房菜") == "我家的私房菜"]
     recipe_id = options.get("recipe_id")
     selected = next((recipe for recipe in recipes if recipe["id"] == recipe_id), None) if recipe_id else None
     if recipe_id and selected is None:
@@ -726,13 +869,22 @@ def plan_menus(lots: list[dict], options: dict, today: date, recipes: list[dict]
     ranked = rank([selected] if selected else recipes)
     # Preserve the familiar recipes when one is already ready to cook. Otherwise
     # try quantified simple dishes instead of stopping at an empty catalogue.
-    if not selected and not any(not menu["missing"] for menu in ranked):
+    if source != "private" and not selected and not any(not menu["missing"] for menu in ranked):
         ids = {recipe["id"] for recipe in recipes}
         ranked = rank([*recipes, *(recipe for recipe in SIMPLE_RECIPES if recipe["id"] not in ids)])
     focus = options["focus"]
     has_stock = any(lot["name"] not in (excluded | SEASONINGS) for lot in usable_lots(lots, today.isoformat()))
-    needs_discovery = bool(not selected and focus not in excluded and (focus or has_stock)
+    needs_discovery = bool(source != "private" and not selected and focus not in excluded and (focus or has_stock)
                            and not any(not menu["missing"] for menu in ranked))
+    if options.get("more_recipes"):
+        seen = set(options.get("recommended_ids", []))
+        ranked = [menu for menu in ranked if "private:" + menu["id"] not in seen]
+        matches = [menu for menu in ranked if len(menu["missing"]) <= options["max_buy"]][:5]
+        # Do not repeat an over-budget closest dish or offer unrelated alternatives.
+        needs_discovery = bool(source != "private" and focus not in excluded and (focus or has_stock))
+        return {"options": options, "matched": matches, "closest": None, "alternatives": [],
+                "message": "目前尚未找到其他符合原條件的料理。", "needs_discovery": needs_discovery,
+                "today": today.isoformat()}
     matches = [menu for menu in ranked if len(menu["missing"]) <= options["max_buy"]][:5]
     closest = ranked[0] if ranked else None
     message = ""
@@ -760,6 +912,8 @@ def plan_menus(lots: list[dict], options: dict, today: date, recipes: list[dict]
         if not options["focus"]:
             message = ("家庭食譜和隨手菜目前沒有用得上庫存主要食材的做法。" if has_stock
                        else "目前還沒有可用的主要食材。可先登記食材，再規劃晚餐。")
+    if source == "private" and not ranked and not selected and options["focus"] not in excluded:
+        message = "目前私房食譜中沒有符合指定食材與忌口的料理。"
     return {"options": options, "matched": matches, "closest": closest,
             "message": message, "alternatives": alternatives, "needs_discovery": needs_discovery,
             "today": today.isoformat()}

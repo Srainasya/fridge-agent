@@ -46,6 +46,18 @@ class WebFeatureTests(unittest.TestCase):
         with self.request(path, body) as response:
             return json.loads(response.read())
 
+    def test_recipe_translation_accepts_a_bounded_batch_and_keeps_legacy_text_input(self):
+        with patch("recipe_translation.translate_with_ai", return_value='["牛肉", "慢煮15分鐘"]') as model:
+            result = self.payload("/api/recipe-translate", {"texts": ["Beef", "Simmer for 15 minutes"]})
+        self.assertEqual(result, {"translations": ["牛肉", "慢煮15分鐘"]})
+        model.assert_awaited_once()
+        with patch("recipe_translation.translate_with_ai", return_value="牛肉"):
+            self.assertEqual(self.payload("/api/recipe-translate", {"text": "Beef"}), {"translated": "牛肉"})
+        for invalid in ([], ["é" * 241], ["Beef"] * 33, ["Beef", 1]):
+            with self.subTest(invalid=type(invalid).__name__), self.assertRaises(HTTPError) as raised:
+                self.payload("/api/recipe-translate", {"texts": invalid})
+            self.assertEqual(raised.exception.code, 400)
+
     def test_web_listener_rejects_a_second_instance_on_the_same_port(self):
         with self.assertRaises(OSError):
             with DemoServer(self.server.server_port, self.fridge, False):
@@ -81,6 +93,43 @@ class WebFeatureTests(unittest.TestCase):
         self.assertEqual({event["kind"] for event in calendar["events"]},
                          {"add", "edit", "delete", "restore"})
 
+    def test_bulk_expired_cleanup_uses_individually_restorable_delete_events(self):
+        self.fridge.add([
+            {"name": "豆腐", "quantity": 100, "unit": "g", "expiry": "2020-01-01"},
+            {"name": "番茄", "quantity": 200, "unit": "g", "expiry": "2020-01-02"},
+            {"name": "牛肉", "quantity": 300, "unit": "g", "expiry": "2099-01-01"},
+        ], action_id=uuid4().hex)
+        expired = [lot for lot in self.payload("/api/state")["lots"]
+                   if lot["days"] is not None and lot["days"] < 0]
+        result = self.payload("/api/stock/delete-expired", {
+            "action_id": uuid4().hex,
+            "items": [{"lot_id": lot["id"], "expected_revision": lot["revision"]} for lot in expired],
+        })
+        self.assertEqual(len(result["items"]), 2)
+        self.assertEqual({lot["name"] for lot in self.payload("/api/state")["lots"]}, {"豆腐", "牛肉"})
+        tofu_event = next(item for item in result["items"] if item["items"][0]["name"] == "豆腐")
+        self.payload("/api/stock/restore", {"event_id": tofu_event["id"]})
+        self.assertEqual(len([lot for lot in self.payload("/api/state")["lots"]
+                              if lot["expiry"] in {"2020-01-01", "2020-01-02"}]), 1)
+
+    def test_staple_settings_api_returns_restock_shortfall(self):
+        saved = self.payload("/api/staples", {"staples": [
+            {"name": "白飯", "quantity": 500, "unit": "g"},
+            {"name": "雞蛋", "quantity": 6, "unit": "顆"},
+            {"name": "食用油", "quantity": 500, "unit": "mL"},
+        ]})
+        self.assertEqual(saved["staples"], [
+            {"name": "白飯", "quantity": 500, "unit": "g"},
+            {"name": "雞蛋", "quantity": 6, "unit": "顆"},
+            {"name": "食用油", "quantity": 500, "unit": "mL"},
+        ])
+        state = self.payload("/api/state")
+        self.assertEqual(state["staples"], [
+            {"name": "白飯", "quantity": 500, "unit": "g", "stock_quantity": 0, "needed": 500},
+            {"name": "雞蛋", "quantity": 6, "unit": "顆", "stock_quantity": 0, "needed": 6},
+            {"name": "食用油", "quantity": 500, "unit": "mL", "stock_quantity": 0, "needed": 500},
+        ])
+
     def test_calendar_chat_pins_the_queried_receipt_across_followups(self):
         def add(quantity, stamp, fingerprint=None):
             action_id = uuid4().hex
@@ -109,7 +158,7 @@ class WebFeatureTests(unittest.TestCase):
 
     def test_receipt_meal_combines_shared_ingredients_without_mutating_stock(self):
         event_id = uuid4().hex
-        request = {"event_id": event_id, "options": {"max_buy": 1}}
+        request = {"event_id": event_id, "options": {"servings": 2, "max_buy": 1}}
         with self.assertRaises(HTTPError) as missing_receipt:
             self.payload("/api/receipt/meal", request)
         self.assertEqual(missing_receipt.exception.code, 400)
@@ -138,9 +187,9 @@ class WebFeatureTests(unittest.TestCase):
             self.assertEqual(meal["needed"][-1], {"name": "紅蘿蔔", "quantity": 340, "unit": "g"})
             self.assertEqual(meal["receipt_used"], ["米", "紅蘿蔔"])
             self.assertFalse(meal["over_limit"])
-            limit = self.payload("/api/receipt/meal", {**request, "options": {"max_buy": 0}, "refresh": True})
+            limit = self.payload("/api/receipt/meal", {**request, "options": {"servings": 2, "max_buy": 0}, "refresh": True})
             self.assertTrue(limit["meal"]["over_limit"])
-            excluded = self.payload("/api/receipt/meal", {**request, "options": {"excludes": ["紅蘿蔔"]}})
+            excluded = self.payload("/api/receipt/meal", {**request, "options": {"servings": 2, "excludes": ["紅蘿蔔"]}})
             self.assertIsNone(excluded["meal"])
         self.assertEqual(self.fridge.state(), before)
         self.payload("/api/stock/undo-import", {"event_id": event_id})

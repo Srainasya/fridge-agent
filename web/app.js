@@ -6,13 +6,31 @@ const safe = value => String(value ?? "").replace(/[&<>"']/g,
 const formatAmount = item => safe(item.quantity) + " " + safe(item.unit);
 const options = () => ({
   servings: Number($("#servings").value), max_buy: Number($("#max-buy").value),
-  excludes: $("#excludes").value, focus: $("#focus").value
+  excludes: $("#excludes").value, focus: $("#focus").value,
+  ...(acceptedDinnerOptions?.recipe_source ? {recipe_source:acceptedDinnerOptions.recipe_source} : {})
+});
+$("#expired-banner").addEventListener("click", event => {
+  const button = event.target.closest("#archive-expired");
+  if (!button || !pantryState) return;
+  void whileBusy(button, async () => {
+    const items = pantryState.lots.filter(lot => lot.days !== null && lot.days < 0)
+      .map(lot => ({lot_id:lot.id, expected_revision:lot.revision}));
+    const result = await call("/api/stock/delete-expired", {items, action_id:crypto.randomUUID()});
+    await refreshAfterMutation("已將 " + result.items.length + " 批過期食材移至紀錄；可從最近的庫存紀錄或日曆逐筆復原。");
+  });
 });
 let lastPlan;
 let acceptedDinnerOptions;
 let conversationId;
 let plannerMessages = [];
+let recommendedRecipeIds = [];
 const conversationStorageKey = "fridge.dinner-conversation.v1";
+const dinnerHistoryKey = "fridge.dinner-history.v1";
+function dinnerArchives() { try { return JSON.parse(localStorage.getItem(dinnerHistoryKey) || "{}"); } catch (_) { return {}; } }
+function refreshDinnerHistory() {
+  const picker = $("#dinner-history"); if (!picker) return;
+  picker.innerHTML = '<option value="">選擇舊對話</option>' + Object.values(dinnerArchives()).filter(x => x.id !== conversationId && x.messages?.length).sort((a,b) => b.updated-a.updated).map(x => '<option value="'+safe(x.id)+'">'+safe((x.messages.find(m=>m.role==="user")?.text || "晚餐對話").slice(0,32))+ ' · '+safe(new Date(x.updated).toLocaleString())+'</option>').join('');
+}
 let activePublicRecipe;
 let activeReceiptMeal;
 let discoveredRecipes = [];
@@ -22,6 +40,7 @@ let discoveryGeneration = 0;
 let manualDiscovery = false;
 let pantryState;
 let pantryGeneration = 0;
+let stapleSettingsDirty = false;
 let shoppingImageUrl;
 let dialogGeneration = 0;
 let receiptUploadGeneration = 0;
@@ -34,10 +53,11 @@ let recordConversationId;
 let recordContext;
 let recordMessages = [];
 let plannerBusy = false;
+let plannerClassifying = false;
 let plannerComposing = false;
 let stockChangedDuringPlan = false;
 const pendingReceiptPlans = [];
-const viewHeadings = {fridge:"hero-title", inventory:"inventory-title", recipes:"recipes-title", calendar:"calendar-title"};
+const viewHeadings = {fridge:"hero-title", inventory:"inventory-title", recipes:"recipes-title", weather:"weather-title", calendar:"calendar-title"};
 const filterIds = ["stock-search", "stock-location", "stock-status", "stock-sort"];
 
 function publicRecipeUrl(value) {
@@ -219,6 +239,21 @@ function loadFilters() {
 
 function renderStock() {
   if (!pantryState) return;
+  const expired = pantryState.lots.filter(lot => lot.days !== null && lot.days < 0);
+  const expiredBanner = $("#expired-banner");
+  expiredBanner.hidden = !expired.length;
+  expiredBanner.innerHTML = expired.length
+    ? '<span>有 ' + expired.length + ' 批食材已過標示日期</span>'
+      + '<button id="archive-expired" class="secondary" type="button">一鍵移至過期紀錄</button>'
+    : "";
+  const restock = (pantryState.staples || []).filter(item => item.needed > 0);
+  const restockBanner = $("#restock-banner");
+  restockBanner.hidden = !restock.length;
+  restockBanner.innerHTML = restock.length
+    ? '<div><strong>常備食材需要補貨</strong><p>' + restock.map(item =>
+      safe(item.name) + ' 還差 ' + formatAmount({quantity:item.needed, unit:item.unit})).join("、")
+      + '</p></div><button id="restock-staples" class="secondary" type="button">帶入入庫表單</button>'
+    : "";
   const filters = readFilters();
   const search = filters["stock-search"].trim().toLocaleLowerCase();
   const location = filters["stock-location"];
@@ -252,6 +287,28 @@ function renderStock() {
   ).join("") || '<p class="empty">' + (pantryState.lots.length ? '沒有符合篩選的食材，可試著清除篩選。' : '登記食材或匯入收據，就能開始規劃。') + '</p>';
 }
 
+function renderStapleSettings() {
+  if (!pantryState || stapleSettingsDirty) return;
+  const rows = $("#staple-rows");
+  rows.innerHTML = (pantryState.staples || []).map(stapleRow).join("");
+}
+
+function stapleRow(staple) {
+  return '<div class="staple-row"><label>食材<span class="staple-name" data-staple-name>'
+    + safe(staple.name) + '</span></label>'
+    + '<label>最低庫存量<input data-staple-quantity type="number" min=".001" step=".001" value="'
+    + safe(staple.quantity) + '" required></label><span class="staple-unit">' + safe(staple.unit) + '</span></div>';
+}
+
+function showStapleRestock() {
+  const items = (pantryState?.staples || []).filter(item => item.needed > 0);
+  if (!items.length) return;
+  showPreview({
+    source:"常備食材補貨", preview_id:crypto.randomUUID(),
+    rows:items.map(item => ({name:item.name, quantity:item.needed, unit:item.unit, expiry:"", location:"冷藏"})),
+  });
+}
+
 function eventAction(event) {
   if (event.undone) return "";
   if (event.kind === "cook") return ' <button class="text-button" data-undo="' + safe(event.id) + '" type="button">撤銷烹煮</button>';
@@ -275,6 +332,7 @@ async function refresh(defaults = false) {
   const state = await call("/api/state");
   if (generation !== pantryGeneration) return;
   pantryState = state;
+  renderStapleSettings();
   $("#pantry-load-error").hidden = true;
   $("#mode").textContent = state.demo ? "示範食材" : "我的冰箱";
   $("#sample").hidden = !state.demo || !["fridge", "inventory"].includes(currentView());
@@ -661,11 +719,26 @@ function responseError(result, fallback) {
 function renderPlan(plan, updateFields, updateDiscovery = true) {
   activePublicRecipe = undefined;
   activeReceiptMeal = undefined;
+  const previousSeen = acceptedDinnerOptions?.focus === plan.options.focus ? recommendedRecipeIds : [];
+  const shown = [...(plan.matched || []).map(menu => "private:" + menu.id),
+    ...(plan.public_suggestions || []).map(recipe => "public:" + recipe.id)];
+  if (!(plan.matched || []).length && plan.closest && plan.options.recipe_source !== "public") shown.push("private:" + plan.closest.id);
+  const seen = [...new Set([...previousSeen, ...(plan.options.recommended_ids || []), ...shown])].slice(-1000);
+  recommendedRecipeIds = seen;
+  if (plan.options.recommended_ids) {
+    plan.options = {...plan.options};
+    delete plan.options.recommended_ids;
+  }
   lastPlan = plan;
   acceptedDinnerOptions = plan.options;
   saveConversation();
   $("#planner-options").hidden = false;
   const current = plan.options;
+  if (plan.decision) {
+    if (updateFields) setDinnerFields(current, false);
+    $("#plans").innerHTML = '<div class="chat-actions"><button type="button" class="secondary" data-dinner-choice="public">'+(plan.decision === "missing" ? "仍想找這個食材的公開食譜" : "改看公開食譜")+'</button><button type="button" class="secondary" data-dinner-choice="stock">依現有食材做私房食譜</button></div>';
+    renderExecution(plan); return;
+  }
   if (updateFields) setDinnerFields(current, updateDiscovery);
   const closest = plan.closest;
   const menuCard = (menu, closest = false, alternativeFocus = "") => {
@@ -675,7 +748,8 @@ function renderPlan(plan, updateFields, updateDiscovery = true) {
     return '<article class="dish"><div><strong>' + safe(menu.name) + '</strong>' +
       (missing ? '<span class="status buy">補買 ' + menu.missing.length + ' 種</span>'
                : '<span class="status">庫存足夠</span>') +
-      '<p>約 ' + menu.minutes + ' 分鐘' + (urgent ? ' · 優先用 ' + urgent : '') + '</p>' +
+      '<p>約 ' + menu.minutes + ' 分鐘</p>' +
+      (urgent ? '<span class="status urgent">⚡ 優先消耗即期：' + urgent + '</span>' : '') +
       (used ? '<p>會用庫存 ' + used + '</p>' : '') +
       (menu.family_note ? '<p class="family-note">' + safe(menu.family_note) + '</p>' : '') +
       (missing ? '<p>還缺 ' + missing + '</p>' : '') +
@@ -686,21 +760,26 @@ function renderPlan(plan, updateFields, updateDiscovery = true) {
       + '</button></article>';
   };
   const publicResults = (plan.public_suggestions || []).slice(0, 3);
-  const publicCards = publicResults.length ? '<section class="alternatives"><h3>也可參考這些網路食譜</h3>'
-    + '<p class="meta">依原食譜份量比對庫存。公開食譜的原始人數與份量可能需要核對。</p>'
+  const publicCards = publicResults.length ? '<section class="alternatives"><h3>' + (current.recipe_source === "public" ? "公開食譜" : "也可參考這些網路食譜") + '</h3>'
+    + '<p class="meta">公開食譜未標示原始人數時，以下為原食譜用量，尚未依指定人數換算；杯、匙等單位也可能需人工核對。</p>'
     + publicResults.map(recipe => {
       const missing = recipe.report.rows.filter(row => row.status === "missing");
-      const status = recipe.over_limit ? "超過補買上限" : recipe.check_count ? "份量待核對" : missing.length
+      const status = recipe.over_limit ? "超過補買上限" : recipe.check_count ? "計量單位需核對" : missing.length
         ? "需準備 " + recipe.missing_count + " 種" : "原份量庫存足夠";
       return '<article class="dish"><div><strong>' + safe(localizedRecipeName(recipe)) + '</strong>'
         + '<span class="status' + (recipe.check_count || missing.length ? ' buy' : '') + '">' + safe(status) + '</span>'
-        + '<p>可用庫存 ' + recipe.stock_used.map(safe).join("、") + '</p>'
-        + (missing.length ? '<p>還需準備 ' + missing.map(row => safe(row.name + " " + missingRecipeAmount(row))).join("、") + '</p>' : '')
+        + (recipe.stock_used.length ? '<p>可用庫存 ' + recipe.stock_used.map(safe).join("、") + '</p>' : '')
+        + (missing.length ? '<p>還需準備 ' + missing.map(row => safe((row.name_zh || row.name) + " " + missingRecipeAmount(row))).join("、") + '</p>' : '')
+        + (recipe.translation_partial ? '<p class="meta">部分翻譯未完成，保留原文。</p>' : '')
         + '<p class="dish-source">TheMealDB' + (recipe.cached ? ' · 先前查詢結果' : '') + '</p></div>'
         + '<button class="secondary" type="button" data-public-dish="' + safe(recipe.id) + '">查看公開做法</button></article>';
     }).join("") + '</section>' : "";
   let rows = plan.matched.map(menu => menuCard(menu)).join("");
-  if (!rows) {
+  if (!rows && current.recipe_source === "public") {
+    rows = publicCards || (plan.more_recipes && plan.public_search_note) ? "" : '<p class="plan-note">' + safe(plan.public_search_note || "目前沒有符合條件的公開食譜。") + '</p>';
+  } else if (!rows && plan.more_recipes && publicCards) {
+    rows = "";
+  } else if (!rows) {
     rows = closest
       ? '<p class="plan-note">依目前份數，還需要補齊下列食材。這道菜超過你設定的補買上限，尚不能直接製作。</p>' + menuCard(closest, true)
       : '<p class="' + (publicCards ? 'plan-note' : 'inline-error') + '">' + safe(plan.message || '目前條件還無法組成一道料理。請核對指定食材是否也被排除，以及庫存名稱、數量和單位。') + '</p>';
@@ -717,7 +796,7 @@ function renderPlan(plan, updateFields, updateDiscovery = true) {
         return primary ? menuCard(menu, false, primary.name) : "";
       }).join("") + '</section>';
   }
-  if (plan.public_search_note) rows += '<p class="plan-note">' + safe(plan.public_search_note) + '</p>';
+  if (plan.public_search_note && (current.recipe_source !== "public" || publicCards)) rows += '<p class="plan-note">' + safe(plan.public_search_note) + '</p>';
   if (plan.discovery && !publicCards) {
     rows += '<p class="plan-note">想看看其他做法？<a href="#recipes">前往食譜查詢</a></p>';
   }
@@ -793,19 +872,47 @@ function displayPlannerMessage({role, text, error}) {
 
 function saveConversation() {
   try {
-    sessionStorage.setItem(conversationStorageKey, JSON.stringify({id:conversationId, messages:plannerMessages.slice(-100),
-      options:acceptedDinnerOptions, recipe:activePublicRecipe?.recipe, receiptMeal:activeReceiptMeal}));
+    const snapshot = {id:conversationId, messages:plannerMessages.slice(-100), options:acceptedDinnerOptions, recipe:activePublicRecipe?.recipe, receiptMeal:activeReceiptMeal, plan:lastPlan, recommendedIds:recommendedRecipeIds, updated:Date.now()};
+    sessionStorage.setItem(conversationStorageKey, JSON.stringify(snapshot));
+    if (snapshot.messages.length) {
+      const archives = dinnerArchives(); archives[conversationId] = snapshot;
+      localStorage.setItem(dinnerHistoryKey, JSON.stringify(archives));
+    }
+    refreshDinnerHistory();
   } catch (_) { /* The live conversation still works without browser storage. */ }
+}
+
+function resetDinnerConversation({clearInput = true} = {}) {
+  saveConversation();
+  ++planGeneration;
+  conversationId = crypto.randomUUID();
+  plannerMessages = [];
+  recommendedRecipeIds = [];
+  acceptedDinnerOptions = undefined;
+  lastPlan = undefined;
+  activePublicRecipe = undefined;
+  activeReceiptMeal = undefined;
+  $("#planner-messages").innerHTML = '<article class="chat-message chat-assistant"><div class="chat-bubble"><span class="chat-name">晚餐小幫手</span><p class="chat-text">今天想吃什麼？告訴我想用的食材。</p></div></article>';
+  $("#plans").innerHTML = "";
+  $("#planner-options").hidden = false;
+  setDinnerFields({servings:1,max_buy:1,focus:"",excludes:pantryState?.excludes || []});
+  if (clearInput) $("#ask").value = "";
+  renderExecution();
+  saveConversation();
+  scrollPlannerConversation();
 }
 
 function restoreConversation() {
   conversationId = crypto.randomUUID();
   try {
     const saved = JSON.parse(sessionStorage.getItem(conversationStorageKey) || "null");
+    refreshDinnerHistory();
     if (!saved || !/^[a-zA-Z0-9-]{12,64}$/.test(saved.id || "")) return;
     conversationId = saved.id;
+    recommendedRecipeIds = Array.isArray(saved.recommendedIds) ? saved.recommendedIds : (saved.options?.recommended_ids || []);
     plannerMessages = Array.isArray(saved.messages) ? saved.messages.slice(-100).filter(entry =>
       entry && (entry.role === "user" || entry.role === "assistant") && typeof entry.text === "string") : [];
+    $("#planner-messages").innerHTML = "";
     plannerMessages.forEach(displayPlannerMessage);
     if (saved.options && Array.isArray(saved.options.excludes)) {
       acceptedDinnerOptions = saved.options;
@@ -818,6 +925,8 @@ function restoreConversation() {
       && saved.receiptMeal.options && Array.isArray(saved.receiptMeal.options.excludes)) {
       activeReceiptMeal = saved.receiptMeal;
     }
+    if (saved.plan && !saved.recipe && !saved.receiptMeal) renderPlan(saved.plan, true, false);
+    refreshDinnerHistory();
     scrollPlannerConversation();
   } catch (_) { /* Start with an empty conversation if storage is unavailable. */ }
 }
@@ -853,21 +962,32 @@ function clearStreamText() {
 function plannerConditions(settings) {
   return settings.servings + ' 人份，最多補買 ' + settings.max_buy + ' 種'
     + (settings.focus ? '，想用' + settings.focus : '')
-    + (settings.excludes?.length ? '，不吃' + settings.excludes.join('、') : '');
+    + (settings.excludes?.length ? '，不吃' + settings.excludes.join('、') : '')
+    + (settings.recipe_source === 'private' ? '，僅私房食譜' : settings.recipe_source === 'public' ? '，僅公開食譜' : '');
 }
 
 function plannerReply(plan) {
+  if (plan.decision) return plan.message;
+  if (plan.more_recipes) {
+    const count = (plan.matched || []).length + (plan.public_suggestions || []).length;
+    if (count) return '保留原本的條件，這次找到 ' + count + ' 道尚未推薦過的料理。可點下方菜卡查看做法。';
+    return plan.public_search_note || '目前沒有其他符合原條件且尚未推薦的料理。可以調整補買上限或更換食材。';
+  }
   const response = plan.assistant_reply || plan.advisor_note;
   const displayReply = typeof response === "string" && response.trim();
   const lines = [];
-  if (displayReply) lines.push(response.trim().replace(/\*\*([^*]+)\*\*/g, "$1"));
+  // Use either the Agent's explanation or the deterministic fallback, not both.
+  // For explicit source requests, render verified cards/results only so history cannot leak other sources.
+  if (displayReply && !plan.options.recipe_source) return response.trim().replace(/\*\*([^*]+)\*\*/g, "$1");
   lines.push('好，這次安排 ' + plannerConditions(plan.options) + '。');
   const publicOptions = plan.public_suggestions || [];
-  if (plan.matched.length) {
+  if (plan.options.recipe_source === "public") {
+    if (!publicOptions.length) lines.push(plan.public_search_note || "目前沒有符合條件的公開食譜。");
+  } else if (plan.matched.length) {
     const best = plan.matched[0];
     const used = (best.stock_used || []).map(item => item.name + ' ' + item.quantity + ' ' + item.unit).join('、');
     if (used) lines.push('「' + best.name + '」會用到庫存的 ' + used + '。' + (best.missing.length ? '缺料已列在菜卡。' : '目前庫存足夠。'));
-    else if (!displayReply) lines.push('找到 ' + plan.matched.length + ' 道符合條件的菜，像是'
+    else lines.push('找到 ' + plan.matched.length + ' 道符合條件的菜，像是'
       + plan.matched.slice(0, 3).map(menu => '「' + menu.name + '」').join('、') + '。');
   } else if (plan.closest) {
     const missing = plan.closest.missing.map(item => item.name + ' ' + item.quantity + ' ' + item.unit).join('、');
@@ -878,9 +998,9 @@ function plannerReply(plan) {
   }
   if (publicOptions.length) {
     const first = publicOptions[0];
-    lines.push('公開食譜「' + localizedRecipeName(first) + '」也用得到 ' + first.stock_used.join('、') + '。'
+    lines.push('公開食譜「' + localizedRecipeName(first) + '」' + (first.stock_used.length ? '可用庫存 ' + first.stock_used.join('、') : '可參考原食譜') + '。'
       + (first.over_limit ? '仍需準備 ' + first.missing_count + ' 種，超過你這次的補買上限。' : ''));
-  } else if (plan.public_search_note) {
+  } else if (plan.public_search_note && plan.options.recipe_source !== "public") {
     lines.push(plan.public_search_note);
   }
   if (plan.matched.length || publicOptions.length) lines.push('可點下方菜卡查看份量、缺料和做法。');
@@ -895,6 +1015,7 @@ function setPlannerBusy(busy) {
   const apply = $("#plan-form button[type=submit]");
   if (send) send.disabled = busy;
   if (apply) apply.disabled = busy;
+  if ($("#new-dinner-chat")) $("#new-dinner-chat").disabled = busy || plannerClassifying;
   const status = $("#planner-chat-status");
   if (status) status.hidden = !busy;
   $("#planner-chat-feed")?.setAttribute?.('aria-busy', String(busy));
@@ -909,11 +1030,17 @@ function setPlannerBusy(busy) {
   }
 }
 
+function isMoreRecipeRequest(text) {
+  return /還有(?:沒有|其他|別的|更多|嗎|呢|什麼)|(?:有沒有|有無)(?:其他|別的|更多).*?(?:料理|菜|食譜)|再(?:幫我)?(?:推薦|找|給我|提供)|看看其他|這些(?:我)?都不喜歡|換(?:一批|其他料理)/.test(text);
+}
+
 async function sendPlannerRequest(text, values, path, rawInput) {
-  if (plannerBusy || !text.trim()) return;
+  if (plannerBusy || plannerClassifying || !text.trim()) return;
   const body = path === "/api/ask" ? {...values, history:conversationHistory()} : values;
+  if (path === "/api/ask" && isMoreRecipeRequest(text) && body.previous) body.previous = {...body.previous, recommended_ids:recommendedRecipeIds};
   setPlannerBusy(true);
   const entry = appendPlannerMessage('user', text, false, false);
+  if (rawInput !== undefined && $("#ask").value === rawInput) $("#ask").value = "";
   try {
     const plan = await replan(body, path, true);
     if (!plan) {
@@ -925,6 +1052,7 @@ async function sendPlannerRequest(text, values, path, rawInput) {
     if (rawInput !== undefined && $("#ask").value === rawInput) $("#ask").value = '';
   } catch (error) {
     if (error.execution) renderExecution(error);
+    if (rawInput !== undefined && !$("#ask").value) $("#ask").value = rawInput;
     appendPlannerMessage('assistant', '這次沒有完成規劃：' + error.message
       + (rawInput !== undefined ? '\n你的訊息還在輸入框，可以再按一次傳送。' : '\n可以再套用一次條件，或用下方訊息告訴我。'), true);
   } finally {
@@ -1092,7 +1220,10 @@ function showPreview(preview, photoUrl = "", sample = false) {
       + '<img class="receipt-photo" src="' + safe(photoUrl) + '" alt="供核對的收據照片"></div>'
       + '<button id="receipt-photo-zoom" class="text-button" type="button" aria-pressed="false">放大原圖</button></details>' : '')
     + (emptyPhoto ? '<p class="plan-note">請依照片補登食材。</p>' : '')
-    + '<p class="meta">請核對食材、數量和單位。效期以包裝標示為準。</p><form id="edit-form" class="dialog-form">'
+    + '<p class="meta">' + (preview.source === "採買清單"
+      ? '已將採買品項和數量帶入表單，請調整實際購入數量並填寫包裝標示的效期。'
+      : '請核對食材、數量和單位。效期以包裝標示為準。')
+      + '</p><form id="edit-form" class="dialog-form">'
     + fields + '<div class="dialog-actions">'
     + (receiptFlow ? '<button id="add-receipt-row" class="secondary" type="button">＋補登食材</button>' : '')
     + '<button class="primary" type="submit">'
@@ -1179,11 +1310,33 @@ function showDish(id) {
     + '<h3>做法</h3><ol>' + steps + '</ol><div class="dialog-actions">'
     + (menu.missing.length ? '<button id="shopping" class="secondary" type="button">製作採買圖片</button>'
        : '<button id="cook" class="primary" type="button">確認煮完，扣庫存</button>') + '</div>');
-  $("#cook")?.addEventListener("click", event => whileBusy(event.currentTarget, async () => {
-    const result = await call("/api/cook", {recipe_id: id, options: selection, action_id: plannedAction});
-    $("#journal").closest("details").open = true;
-    await refreshAfterMutation(result.title + "。庫存已更新，可以到紀錄撤銷。", generation);
-  }));
+  $("#shopping")?.insertAdjacentHTML?.("afterend", '<button id="shopping-to-stock" class="secondary" type="button">買回來了（一鍵入庫）</button>');
+  const addShoppingRows = () => showPreview({
+    source:"採買清單", preview_id:crypto.randomUUID(),
+    rows:menu.missing.map(item => ({...item, expiry:"", location:"冷藏"})),
+  });
+  $("#shopping-to-stock")?.addEventListener("click", addShoppingRows);
+  $("#cook")?.addEventListener("click", () => {
+    const leftovers = menu.leftovers || [];
+    const choices = leftovers.map(item => '<label class="remainder-choice">順便用完剩餘的 '
+      + formatAmount(item) + ' ' + safe(item.name) + '（清零該批次）<input type="checkbox" data-use-remainder value="'
+      + item.lot_id + '"></label>').join("");
+    const confirmGeneration = dialog("確認煮完", (choices
+      ? '<p>這道料理有少量剩餘食材，可選擇一併用完：</p><div class="dialog-form">' + choices + '</div>'
+      : '<p>確認依食譜份量扣除庫存？</p>')
+      + '<div class="dialog-actions"><button id="confirm-cook" class="primary" type="button">確認煮完，扣庫存</button></div>');
+    $("#confirm-cook").addEventListener("click", event => whileBusy(event.currentTarget, async () => {
+      const useRemainders = [...$("#dialog-body").querySelectorAll("[data-use-remainder]:checked")]
+        .map(input => Number(input.value));
+      const result = await call("/api/cook", {
+        recipe_id:id, options:selection, action_id:plannedAction, use_remainders:useRemainders,
+      });
+      $("#journal").closest("details").open = true;
+      const detail = result.leftover_used?.length ? " 已一併用完 " + result.leftover_used
+        .map(item => item.name + " " + item.quantity + " " + item.unit).join("、") + "。" : "";
+      await refreshAfterMutation(result.title + "。庫存已更新，可以到紀錄撤銷。" + detail, confirmGeneration);
+    }));
+  });
   $("#shopping")?.addEventListener("click", event => whileBusy(event.currentTarget, async () => {
     const blob = await call("/api/shopping", {recipe_id: id, options: selection});
     if (generation !== dialogGeneration) return;
@@ -1194,9 +1347,14 @@ function showDish(id) {
       + ' 人份計算，只列需要補買的食材。</p><ul id="shopping-text">' + missing + '</ul>'
       + '<details><summary>預覽採買圖片</summary><img class="shopping-preview" src="' + safe(url)
       + '" alt=""></details><div class="dialog-actions">'
+      + '<button id="shopping-to-stock" class="secondary" type="button">我買回來了（一鍵入庫）</button>'
       + '<button id="copy-shopping" class="secondary" type="button">複製清單</button>'
       + '<a class="primary image-download" href="' + safe(url) + '" download="shopping-list.png">下載圖片</a></div>');
     shoppingImageUrl = url;
+    $("#shopping-to-stock").addEventListener("click", () => showPreview({
+      source:"採買清單", preview_id:crypto.randomUUID(),
+      rows:menu.missing.map(item => ({...item, expiry:"", location:"冷藏"})),
+    }));
     $("#copy-shopping").addEventListener("click", event => whileBusy(event.currentTarget, async () => {
       if (!navigator.clipboard?.writeText) throw new Error("瀏覽器無法使用剪貼簿，請選取上方清單文字複製。");
       await navigator.clipboard.writeText(menu.missing.map(item => item.name + " " + item.quantity + " " + item.unit).join("\n"));
@@ -1216,6 +1374,23 @@ for (const id of filterIds) {
 $("#reset-filters").addEventListener("click", () => {
   for (const id of filterIds) $("#" + id).value = id === "stock-sort" ? "expiry" : "";
   saveFilters(); renderStock();
+});
+$("#staple-rows").addEventListener("input", event => {
+  if (event.target.matches("[data-staple-quantity]")) stapleSettingsDirty = true;
+});
+$("#save-staples").addEventListener("click", event => whileBusy(event.currentTarget, async () => {
+  const staples = [...$("#staple-rows").querySelectorAll(".staple-row")].map(row => ({
+    name:row.querySelector("[data-staple-name]").textContent,
+    quantity:row.querySelector("[data-staple-quantity]").value,
+    unit:row.querySelector(".staple-unit").textContent,
+  })).filter(item => item.quantity !== "");
+  const result = await call("/api/staples", {staples});
+  stapleSettingsDirty = false;
+  await refresh();
+  notify("已儲存常備食材補貨門檻。");
+}));
+$("#restock-banner").addEventListener("click", event => {
+  if (event.target.closest("#restock-staples")) showStapleRestock();
 });
 $("#stock").addEventListener("click", event => {
   const button = event.target.closest("[data-edit-lot], [data-delete-lot]");
@@ -1309,15 +1484,54 @@ $("#save-excludes").addEventListener("click", event => whileBusy(event.currentTa
     status.textContent = error.message;
   }
 }));
-$("#ask-form").addEventListener("submit", event => {
+$("#dinner-history")?.addEventListener("change", event => {
+  if (plannerBusy || plannerClassifying) { event.target.value = ""; return; }
+  const saved = dinnerArchives()[event.target.value]; if (!saved) return;
+  saveConversation(); ++planGeneration; lastPlan = undefined; acceptedDinnerOptions = undefined; activePublicRecipe = undefined; activeReceiptMeal = undefined;
+  $("#plans").innerHTML = ""; $("#ask").value = "";
+  sessionStorage.setItem(conversationStorageKey, JSON.stringify(saved)); restoreConversation();
+});
+$("#plans")?.addEventListener("click", event => {
+  const choice = event.target.closest("[data-dinner-choice]");
+  if (!choice || plannerBusy || !acceptedDinnerOptions) return;
+  const text = choice.dataset.dinnerChoice === "public" ? "改成公開食譜，仍想用" + acceptedDinnerOptions.focus : "依現有食材做私房食譜";
+  void sendPlannerRequest(text, {message:text, previous:acceptedDinnerOptions}, "/api/ask");
+});
+$("#new-dinner-chat")?.addEventListener("click", () => {
+  if (plannerBusy || plannerClassifying) return;
+  resetDinnerConversation();
+  $("#ask").focus();
+});
+$("#ask-form").addEventListener("submit", async event => {
   event.preventDefault();
   const raw = $("#ask").value;
   const text = raw.trim();
-  if (!text || plannerBusy || plannerComposing) return;
-  if (activePublicRecipe) {
+  if (!text || plannerBusy || plannerComposing || plannerClassifying) return;
+  const moreRecipes = isMoreRecipeRequest(text);
+  if (!moreRecipes && (acceptedDinnerOptions || activePublicRecipe || plannerMessages.length)) {
+    plannerClassifying = true;
+    $("#send-ask").disabled = true;
+    $("#new-dinner-chat").disabled = true;
+    $("#planner-chat-status").hidden = false;
+    let fresh = /重新開始|新對話|下一道|另一道|新一道|換一道|接下來/.test(text);
+    try {
+      if (!fresh) fresh = (await call("/api/dinner-intent", {message:text, previous:acceptedDinnerOptions,
+        history:conversationHistory(), active_recipe:!!activePublicRecipe})).new_topic === true;
+    } catch (_) { /* Explicit reset remains available even if classification fails. */ }
+    finally {
+      plannerClassifying = false;
+      $("#send-ask").disabled = false;
+      $("#new-dinner-chat").disabled = false;
+      $("#planner-chat-status").hidden = true;
+    }
+    if (fresh && !(acceptedDinnerOptions?.awaiting && acceptedDinnerOptions.focus && text.includes(acceptedDinnerOptions.focus))) resetDinnerConversation({clearInput:false});
+    if (/^(重新開始|新對話)[。！!\s]*$/.test(text)) { $("#ask").value = ""; return; }
+  }
+  if (!moreRecipes && activePublicRecipe && !/(私房|家傳|家庭食譜|公開食譜|網路食譜|線上食譜|不限來源)/.test(text)) {
     void sendPublicRecipeQuestion(text, raw);
     return;
   }
+  if (activePublicRecipe) { activePublicRecipe = undefined; saveConversation(); }
   const current = acceptedDinnerOptions || options();
   const previous = {...current, excludes: Array.isArray(current.excludes) ? [...current.excludes]
     : current.excludes.split(/[、，,；;]/).map(value => value.trim()).filter(Boolean)};
@@ -1328,7 +1542,7 @@ $("#ask").addEventListener('compositionend', () => { plannerComposing = false; }
 $("#ask").addEventListener('keydown', event => {
   if (event.key !== 'Enter' || event.shiftKey || event.isComposing || plannerComposing || event.keyCode === 229) return;
   event.preventDefault();
-  if (!plannerBusy && !event.repeat && $("#ask").value.trim()) $("#ask-form").requestSubmit($("#send-ask"));
+  if (!plannerBusy && !plannerClassifying && !event.repeat && $("#ask").value.trim()) $("#ask-form").requestSubmit($("#send-ask"));
 });
 $("#chat-starters")?.addEventListener('click', event => {
   const button = event.target.closest('[data-chat-prompt]');
@@ -1500,9 +1714,11 @@ function recipeDialogGuard() {
   return () => request === recipeDialogRequest && dialogAtStart === dialogGeneration;
 }
 
+function displayRecipeUnit(unit) { return ({g:"克",kg:"公斤",mL:"毫升",L:"公升",顆:"顆"})[unit] || unit; }
+
 function missingRecipeAmount(row) {
-  if (typeof row.missing === "number") return row.missing + " " + row.unit;
-  return row.measure || "份量待確認";
+  if (typeof row.missing === "number") return row.missing + " " + displayRecipeUnit(row.unit);
+  return row.measure_zh || row.measure || "份量待確認";
 }
 
 function publicRecipeSummary(report) {
@@ -1564,6 +1780,7 @@ async function sendPublicRecipeQuestion(text, raw) {
   const history = conversationHistory();
   setPlannerBusy(true);
   const entry = appendPlannerMessage("user", text, false, false);
+  if ($("#ask").value === raw) $("#ask").value = "";
   try {
     const report = await refreshPublicRecipePlan(text, history);
     if (!report) return;
@@ -1573,6 +1790,7 @@ async function sendPublicRecipeQuestion(text, raw) {
     if ($("#ask").value === raw) $("#ask").value = "";
   } catch (error) {
     if (error.execution) renderExecution(error);
+    if (!$("#ask").value) $("#ask").value = raw;
     appendPlannerMessage("assistant", "這次沒有完成食譜討論。" + error.message, true);
   } finally {
     setPlannerBusy(false);
@@ -1677,6 +1895,35 @@ $("#discover-form").addEventListener("submit", event => {
     renderDiscovery(found);
   });
 });
+function publicRecipeDetailText(meal, selected) {
+  const originalUrl = [meal.source_url, meal.url, selected?.url].map(publicRecipeUrl).find(Boolean);
+  const instructions = typeof meal.instructions_zh === "string" && meal.instructions_zh.trim() ? meal.instructions_zh.trim()
+    : typeof meal.instructions === "string" ? meal.instructions.trim() : "";
+  const preferredSteps = Array.isArray(meal.steps_zh) ? meal.steps_zh : meal.steps;
+  const steps = Array.isArray(preferredSteps) ? preferredSteps.filter(step => typeof step === "string" && step.trim()) : [];
+  const originalIngredients = Array.isArray(meal.ingredients) ? meal.ingredients : [];
+  const ingredients = originalIngredients.map((item, index) => ({...item,
+    name:meal.ingredients_zh?.[index]?.name || item.name_zh || item.name,
+    measure:meal.ingredients_zh?.[index]?.measure || item.measure_zh || item.measure}));
+  const originalInstructions = typeof meal.instructions === "string" ? meal.instructions.trim() : "";
+  const originalSteps = Array.isArray(meal.steps) ? meal.steps.filter(step => typeof step === "string" && step.trim()) : [];
+  const originalText = (["partial", "original"].includes(meal.language) || meal.name_zh || meal.instructions_zh || meal.ingredients_zh || meal.steps_zh)
+    ? '<details class="recipe-original"><summary>查看原文</summary><p class="meta">' + safe(meal.name || selected?.name || "") + '</p>'
+      + '<ul class="ingredient-list">' + originalIngredients.map(item => '<li><span>' + safe(item.name) + '</span><span>'
+        + safe(item.measure || "份量待確認") + '</span></li>').join("") + '</ul>'
+      + (originalInstructions ? '<p class="recipe-instructions">' + safe(originalInstructions) + '</p>'
+        : originalSteps.length ? '<ol>' + originalSteps.map(step => '<li>' + safe(step) + '</li>').join("") + '</ol>' : '') + '</details>' : "";
+  const title = localizedRecipeName(meal.name || meal.name_zh ? meal : selected);
+  const html = '<ul class="ingredient-list">'
+    + ingredients.map(item => '<li><span>' + safe(item.name) + '</span><span>'
+      + safe(item.measure || "份量待確認") + '</span></li>').join("") + '</ul>'
+    + (instructions ? '<h3>做法</h3><p class="recipe-instructions">' + safe(instructions) + '</p>'
+      : steps.length ? '<h3>做法</h3><ol>' + steps.map(step => '<li>' + safe(step) + '</li>').join('') + '</ol>'
+      : '<p class="plan-note">完整做法請至原始食譜查看。</p>')
+    + originalText
+    + (originalUrl ? '<p><a href="' + safe(originalUrl) + '" target="_blank" rel="noreferrer">開啟原始食譜</a></p>' : '');
+  return {title, ingredients, html};
+}
 function openPublicRecipeDetail(button, selected, stillSelected) {
   const mealId = String(selected.id);
   if (!validRecipeId(mealId)) return;
@@ -1699,45 +1946,41 @@ function openPublicRecipeDetail(button, selected, stillSelected) {
         + (sourceUrl ? '<p><a href="' + safe(sourceUrl) + '" target="_blank" rel="noreferrer">開啟原始食譜</a></p>' : ''));
       return;
     }
-    if (typeof RecipeLocale !== "undefined") {
-      try { meal = await RecipeLocale.localizeDetail(meal, mealId); }
-      catch (_) { meal = {...meal, language:"original"}; }
-    }
-    if (!isCurrent()) return;
-    const originalUrl = [meal.source_url, meal.url, selected?.url].map(publicRecipeUrl).find(Boolean);
-    const instructions = typeof meal.instructions_zh === "string" && meal.instructions_zh.trim() ? meal.instructions_zh.trim()
-      : typeof meal.instructions === "string" ? meal.instructions.trim() : "";
-    const preferredSteps = Array.isArray(meal.steps_zh) ? meal.steps_zh : meal.steps;
-    const steps = Array.isArray(preferredSteps) ? preferredSteps.filter(step => typeof step === "string" && step.trim()) : [];
     const originalIngredients = Array.isArray(meal.ingredients) ? meal.ingredients : [];
-    const ingredients = originalIngredients.map((item, index) => ({...item,
-      name:meal.ingredients_zh?.[index]?.name || item.name_zh || item.name,
-      measure:meal.ingredients_zh?.[index]?.measure || item.measure_zh || item.measure}));
-    const originalInstructions = typeof meal.instructions === "string" ? meal.instructions.trim() : "";
-    const originalSteps = Array.isArray(meal.steps) ? meal.steps.filter(step => typeof step === "string" && step.trim()) : [];
-    const originalText = (["partial", "original"].includes(meal.language) || meal.name_zh || meal.instructions_zh || meal.ingredients_zh || meal.steps_zh)
-      ? '<details class="recipe-original"><summary>查看原文</summary><p class="meta">' + safe(meal.name || selected?.name || "") + '</p>'
-        + '<ul class="ingredient-list">' + originalIngredients.map(item => '<li><span>' + safe(item.name) + '</span><span>'
-          + safe(item.measure || "份量待確認") + '</span></li>').join("") + '</ul>'
-        + (originalInstructions ? '<p class="recipe-instructions">' + safe(originalInstructions) + '</p>'
-          : originalSteps.length ? '<ol>' + originalSteps.map(step => '<li>' + safe(step) + '</li>').join("") + '</ol>' : '') + '</details>' : "";
-    const title = localizedRecipeName(meal.name || meal.name_zh ? meal : selected);
+    const translateDetail = typeof RecipeLocale !== "undefined";
+    const initial = selected.name_zh && !meal.name_zh ? {...meal, name_zh:selected.name_zh} : meal;
+    const display = publicRecipeDetailText(initial, selected);
     const estimate = originalIngredients.length ? '<section class="public-recipe-estimate" aria-label="食材缺口試算">'
       + '<div class="public-recipe-buttons"><button type="button" class="primary" id="calculate-recipe-shortage">試算缺少的食材</button>'
       + '<button type="button" class="secondary" id="continue-recipe-chat" hidden>這道想做，帶到晚餐對話</button></div>'
       + '<p id="recipe-shortage-status" class="meta" role="status"></p><div id="recipe-shortage-results"></div></section>' : "";
-    const detailGeneration = dialog(title, recipeFreshnessNote(meal) + recipeLanguageNote(meal) + estimate
-      + '<ul class="ingredient-list">'
-      + ingredients.map(item => '<li><span>' + safe(item.name) + '</span><span>'
-        + safe(item.measure || "份量待確認") + '</span></li>').join("") + '</ul>'
-      + (instructions ? '<h3>做法</h3><p class="recipe-instructions">' + safe(instructions) + '</p>'
-        : steps.length ? '<h3>做法</h3><ol>' + steps.map(step => '<li>' + safe(step) + '</li>').join('') + '</ol>'
-        : '<p class="plan-note">完整做法請至原始食譜查看。</p>')
-      + originalText
-      + (originalUrl ? '<p><a href="' + safe(originalUrl) + '" target="_blank" rel="noreferrer">開啟原始食譜</a></p>' : ''));
-    if (estimate) connectRecipeEstimate({id:mealId, name:title.slice(0, 180),
+    const language = translateDetail
+      ? '<p class="recipe-language-note" id="public-recipe-language" role="status">正在翻譯，先顯示原文</p>'
+      : recipeLanguageNote(meal);
+    const detailGeneration = dialog(display.title, recipeFreshnessNote(meal) + language + estimate
+      + '<div id="public-recipe-copy">' + display.html + '</div>');
+    const recipe = {id:mealId, name:display.title.slice(0, 180),
       ingredients:originalIngredients.map((item, index) => ({name:item.name, measure:item.measure || "",
-        label:ingredients[index].name.slice(0, 180), display_measure:(ingredients[index].measure || "").slice(0, 180)}))}, detailGeneration);
+        label:display.ingredients[index].name.slice(0, 180),
+        display_measure:(display.ingredients[index].measure || "").slice(0, 180)}))};
+    if (estimate) connectRecipeEstimate(recipe, detailGeneration);
+    if (!translateDetail) return;
+    void Promise.resolve().then(() => RecipeLocale.localizeDetail(initial, mealId))
+      .catch(() => ({...initial, language:"original"}))
+      .then(localized => {
+        if (!stillSelected() || detailGeneration !== dialogGeneration || !$("#dialog").open) return;
+        const current = publicRecipeDetailText(localized, selected);
+        $("#dialog-title").textContent = current.title;
+        $("#public-recipe-copy").innerHTML = current.html;
+        const note = $("#public-recipe-language");
+        note.textContent = localized.language === "zh-Hant" ? "" : "部分內容暫以原文顯示";
+        note.hidden = !note.textContent;
+        recipe.name = current.title.slice(0, 180);
+        recipe.ingredients.forEach((item, index) => {
+          item.label = current.ingredients[index].name.slice(0, 180);
+          item.display_measure = (current.ingredients[index].measure || "").slice(0, 180);
+        });
+      });
   });
 }
 $("#discover-results").addEventListener("click", event => {
@@ -1872,7 +2115,7 @@ function showFamilyRecipe(recipes, index, previousScroll = 0) {
     const settings = acceptedDinnerOptions || options();
     closeDialog();
     openView("fridge");
-    void sendPlannerRequest("用目前庫存試算「" + recipe.name + "」", {...settings, recipe_id:recipe.id}, "/api/plan");
+    void sendPlannerRequest("用目前庫存試算「" + recipe.name + "」", {...settings, recipe_source:"private", recipe_id:recipe.id}, "/api/plan");
   });
 }
 
@@ -1989,5 +2232,5 @@ restoreConversation();
 restoreRecordConversation();
 void loadRecipeAgentStatus();
 $("#retry-pantry")?.addEventListener("click", event => loadPantry(event.currentTarget));
-const restoreDinnerPlan = Boolean(activePublicRecipe || acceptedDinnerOptions);
+const restoreDinnerPlan = Boolean(activePublicRecipe || (acceptedDinnerOptions && !lastPlan));
 void loadPantry().then(() => { if (restoreDinnerPlan && !plannerBusy) void refreshStockPlan(); });

@@ -268,6 +268,40 @@ class McpAdapterTests(unittest.IsolatedAsyncioTestCase):
                                                   "arguments": {"ingredient": "豆腐"},
                                                   "sent_arguments": {"ingredient": "tofu"}}]})
 
+    async def test_recipe_agent_follows_a_successful_search_with_the_requested_details(self):
+        def tool_turn(name, call_id, text):
+            return SimpleNamespace(text=text, messages=[SimpleNamespace(contents=[
+                SimpleNamespace(type="function_call", name=name, call_id=call_id,
+                                parse_arguments=Mock(return_value={"id": "52947"})),
+                SimpleNamespace(type="function_result", call_id=call_id, exception=None),
+            ])])
+
+        adapter = self.adapter
+        details = SimpleNamespace(name="get_meal")
+        server = SimpleNamespace(functions=[SimpleNamespace(name="meals_by_ingredient"), details])
+        async_context = MagicMock()
+        async_context.__aenter__ = AsyncMock(return_value=server)
+        async_context.__aexit__ = AsyncMock(return_value=False)
+        adapter.MCPStreamableHTTPTool = MagicMock(return_value=async_context)
+        session = object()
+        agent = SimpleNamespace(create_session=Mock(return_value=session), run=AsyncMock(side_effect=[
+            tool_turn("meals_by_ingredient", "search", "找到豬肉食譜"),
+            tool_turn("get_meal", "detail", "豬排丼的做法"),
+        ]))
+        agent_context = MagicMock()
+        agent_context.__aenter__ = AsyncMock(return_value=agent)
+        agent_context.__aexit__ = AsyncMock(return_value=False)
+        adapter.Agent = MagicMock(return_value=agent_context)
+        framework = SimpleNamespace(function_middleware=lambda function: function)
+        with (patch.dict("sys.modules", {"agent_framework": framework}),
+              patch.object(adapter, "provider", return_value=object())):
+            answer = await adapter._ask_recipe_mcp("找豬肉料理看看做法", adapter.PIPEWORX_RECIPE_MCP_URL)
+
+        self.assertEqual(answer["text"], "豬排丼的做法")
+        self.assertEqual(answer["tools_used"], ["meals_by_ingredient", "get_meal"])
+        self.assertTrue(all(call.kwargs["session"] is session for call in agent.run.await_args_list))
+        self.assertEqual(agent.run.await_args_list[1].kwargs["tools"], [details])
+
     async def test_recipe_agent_requires_model_and_rejects_plaintext_remote_endpoint(self):
         adapter = self.adapter
         with patch.dict(os.environ, {"PANTRY_AGENT_MCP_URL": "http://recipes.example.org/mcp"}), \

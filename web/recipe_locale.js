@@ -1,211 +1,183 @@
 "use strict";
 
-// Translate public recipe text only. Original API records, quantities and URLs
-// stay intact. Household conversations and stock never enter this module.
+// Localize public recipes while keeping original data for calculation and display.
 var RecipeLocale = (() => {
-  const STORE = "fridge-recipe-zh-v1";
-  const DAY_STORE = "fridge-recipe-translation-budget-v1";
-  const LIMIT = 384;
-  const AGE = 30 * 86400000;
-  const chinese = text => /[\u3400-\u9fff]/.test(text);
-  const key = text => text.trim().toLowerCase().replace(/\s+/g, " ");
-  let dictionaryPromise;
-  let nativePromise;
-  const inflight = new Map();
-  let remoteFailureUntil = 0;
-
-  async function dictionary() {
-    if (!dictionaryPromise) dictionaryPromise = fetch('/recipe-zh.json').then(response => {
-      if (!response.ok) throw new Error('Dictionary unavailable');
-      return response.json();
-    }).then(data => ({titles:data.titles || {}, ingredients:data.ingredients || {}, units:data.units || {}}))
-      .catch(() => ({titles:{}, ingredients:{}, units:{}}));
-    return dictionaryPromise;
-  }
+  const store = "fridge-recipe-zh-v1";
+  const cacheAge = 30 * 24 * 60 * 60 * 1000;
+  const maxFragmentBytes = 480;
+  const maxBatch = 32;
+  const utf8 = new TextEncoder();
+  const inFlight = new Map();
+  const hasChinese = text => /[\u3400-\u9fff]/.test(text || "");
+  const normalize = text => text.trim().toLowerCase().replace(/\s+/g, " ");
+  const temperatureAndTime = {
+    celsius:"C", "°c":"C", "攝氏":"C", fahrenheit:"F", "°f":"F", "華氏":"F",
+    hour:"h", hours:"h", hr:"h", hrs:"h", "小時":"h",
+    minute:"m", minutes:"m", min:"m", mins:"m", "分鐘":"m",
+    second:"s", seconds:"s", sec:"s", secs:"s", "秒鐘":"s", "秒":"s",
+  };
+  let dictionary;
+  let retryAfter = 0;
 
   function prepare() {
-    if (!nativePromise && typeof Translator !== 'undefined') {
-      nativePromise = (async () => {
-        const options = {sourceLanguage:'en', targetLanguage:'zh-Hant'};
-        if (await Translator.availability(options) !== 'available') return null;
-        return Translator.create(options);
-      })().catch(() => null);
+    if (!dictionary) dictionary = fetch("/recipe-zh.json")
+      .then(response => response.ok ? response.json() : {})
+      .catch(() => ({}))
+      .then(data => {
+        const entries = key => new Map(Object.entries(data?.[key] || {})
+          .filter(([, value]) => typeof value === "string" && value.trim())
+          .map(([word, value]) => [normalize(word), value]));
+        const units = entries("units");
+        const terms = [...units.keys()].filter(term => /^[a-z ]+$/.test(term))
+          .sort((a, b) => b.length - a.length);
+        const unitPattern = terms.length ? new RegExp("(?<![A-Za-z])(?:" + terms.join("|") + ")(?![A-Za-z])", "gi") : null;
+        return {titles:entries("titles"), ingredients:entries("ingredients"), units, unitPattern};
+      });
+    return dictionary;
+  }
+
+  function faithful(source, translated) {
+    const tokens = text => {
+      const normalized = text.normalize("NFKC").replaceAll("⁄", "/");
+      const numbers = normalized.match(/\d+(?:[.,/]\d+)*/g) || [];
+      const units = [...normalized.matchAll(/°\s*[cf]\b|\b(?:celsius|fahrenheit|hours?|hrs?|minutes?|mins?|seconds?|secs?)\b|攝氏|華氏|小時|分鐘|秒鐘|秒/gi)]
+        .map(([unit]) => temperatureAndTime[unit.toLowerCase().replace(/\s+/g, "")]);
+      return JSON.stringify([numbers, units]);
+    };
+    return tokens(source) === tokens(translated);
+  }
+
+  function valid(source, value) {
+    return typeof value === "string" && value.length <= 2 * maxFragmentBytes
+      && hasChinese(value) && faithful(source, value);
+  }
+
+  function readCache() {
+    try {
+      const values = JSON.parse(localStorage.getItem(store) || "[]");
+      if (!Array.isArray(values)) return new Map();
+      const now = Date.now();
+      return new Map(values.filter(row => typeof row?.text === "string" && Number.isFinite(row.at)
+        && row.at <= now && now - row.at < cacheAge && valid(row.text, row.zh))
+        .map(row => [row.text, row]));
+    } catch (_) {
+      return new Map();
     }
   }
 
-  function entries() {
+  function writeCache(texts, values) {
     try {
-      const raw = localStorage.getItem(STORE);
-      if (!raw || raw.length > 1500000) return [];
-      const data = JSON.parse(raw);
-      if (!Array.isArray(data)) return [];
-      return data.filter(row => row && typeof row.text === 'string' && typeof row.zh === 'string'
-        && chinese(row.zh) && Number.isFinite(row.at) && row.at <= Date.now() + 300000
-        && Date.now() - row.at <= AGE).slice(0, LIMIT);
-    } catch (_) { return []; }
+      const cached = readCache();
+      const at = Date.now();
+      texts.forEach((text, index) => {
+        if (values[index] === text) return;
+        cached.delete(text);
+        cached.set(text, {text, zh:values[index], at});
+      });
+      localStorage.setItem(store, JSON.stringify([...cached.values()].slice(-256)));
+    } catch (_) {
+      // Storage can be blocked or full. The current translation is still usable.
+    }
   }
 
-  function cached(text) { return entries().find(row => row.text === text)?.zh || ''; }
-
-  function remember(text, zh) {
-    if (!zh || !chinese(zh)) return;
-    const saved = [{text, zh, at:Date.now()}, ...entries().filter(row => row.text !== text)].slice(0, LIMIT);
-    try { localStorage.setItem(STORE, JSON.stringify(saved)); } catch (_) { /* Optional cache. */ }
-  }
-
-  function reserve(characters) {
-    const day = new Date().toISOString().slice(0, 10);
-    let used = 0;
-    try {
-      const old = JSON.parse(localStorage.getItem(DAY_STORE) || '{}');
-      if (old.day === day && Number.isFinite(old.used)) used = Math.max(0, old.used);
-    } catch (_) { /* No saved usage. */ }
-    if (used + characters > 4500) return false;
-    try { localStorage.setItem(DAY_STORE, JSON.stringify({day, used:used + characters})); } catch (_) { /* Provider still enforces its own limit. */ }
-    return true;
-  }
-
-  function decode(text) {
-    const entities = {amp:'&', lt:'<', gt:'>', quot:'"', apos:"'", nbsp:' '};
-    return text.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (whole, name) => {
-      if (name[0] !== '#') return entities[name.toLowerCase()] || whole;
-      const point = name[1].toLowerCase() === 'x' ? parseInt(name.slice(2),16) : Number(name.slice(1));
-      return point >= 0 && point <= 0x10ffff ? String.fromCodePoint(point) : whole;
-    });
-  }
-
-  function faithfulNumbers(source, translated) {
-    const numbers = text => text.normalize('NFKC').replaceAll('⁄', '/').match(/\d+(?:[.,/]\d+)*/g) || [];
-    const expected = numbers(source), actual = numbers(translated);
-    return expected.length === actual.length && expected.every((number, index) => number === actual[index]);
-  }
-
-  async function timeLimit(promise, duration) {
-    let timer;
-    try {
-      return await Promise.race([promise, new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('Translation timed out')), Math.max(1, duration));
-      })]);
-    } finally { clearTimeout(timer); }
-  }
-
-  async function translate(text, deadline) {
-    if (typeof text !== 'string' || !text.trim()) return '';
-    text = text.trim();
-    if (chinese(text)) return text;
-    const heading = {'serve':'上桌', 'serve:':'上桌', 'serving':'上桌', 'serving:':'上桌'}[key(text)];
-    if (heading) return heading;
-    const previous = cached(text);
-    if (previous && faithfulNumbers(text, previous)) return previous;
-    if (Date.now() >= deadline) return '';
-    if (inflight.has(text)) return inflight.get(text);
-    const promise = (async () => {
-      if (nativePromise) {
-        try {
-          const native = await timeLimit(nativePromise, Math.min(1500, deadline - Date.now()));
-          if (native) {
-            const translated = await timeLimit(native.translate(text), Math.min(4000, deadline - Date.now()));
-            if (typeof translated === 'string' && chinese(translated) && faithfulNumbers(text, translated)) {
-              remember(text, translated); return translated;
-            }
-          }
-        } catch (_) { /* The public translation service remains optional. */ }
+  function splitForTranslation(text) {
+    if (utf8.encode(text).length <= maxFragmentBytes) return [text];
+    const pieces = [];
+    let chunk = "";
+    for (const word of text.trim().split(/\s+/)) {
+      if (utf8.encode(word).length > maxFragmentBytes) return [];
+      const next = chunk ? chunk + " " + word : word;
+      if (utf8.encode(next).length > maxFragmentBytes) {
+        pieces.push(chunk);
+        chunk = word;
+      } else {
+        chunk = next;
       }
-      if (Date.now() < remoteFailureUntil || Date.now() >= deadline || new TextEncoder().encode(text).length > 480 || !reserve(text.length)) return '';
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), Math.max(1, Math.min(6000, deadline - Date.now())));
-      try {
-        const response = await fetch('https://api.mymemory.translated.net/get?' + new URLSearchParams({q:text, langpair:'en|zh-TW'}),
-          {method:'GET', mode:'cors', credentials:'omit', referrerPolicy:'no-referrer', signal:controller.signal});
-        if (!response.ok) throw new Error('Translation unavailable');
-        const data = await response.json();
-        if (Number(data.responseStatus) !== 200 || data.quotaFinished) throw new Error('Translation unavailable');
-        const translated = typeof data.responseData?.translatedText === 'string' ? decode(data.responseData.translatedText).trim() : '';
-        if (!chinese(translated) || !faithfulNumbers(text, translated)) return '';
-        remember(text, translated);
-        return translated;
-      } catch (_) {
-        // Do not repeatedly query an unavailable service for every ingredient.
-        remoteFailureUntil = Date.now() + 60000;
-        return '';
-      } finally { clearTimeout(timer); }
-    })();
-    inflight.set(text, promise);
-    try { return await promise; } finally { inflight.delete(text); }
+    }
+    if (chunk) pieces.push(chunk);
+    return pieces;
   }
 
-  async function mapLimit(rows, mapper, limit = 3) {
-    const result = new Array(rows.length);
-    let next = 0;
-    await Promise.all(Array.from({length:Math.min(limit, rows.length)}, async () => {
-      while (next < rows.length) { const index = next++; result[index] = await mapper(rows[index], index); }
-    }));
-    return result;
+  async function requestBatch(texts) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const response = await fetch("/api/recipe-translate", {
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({texts}), signal:controller.signal,
+      });
+      if (!response.ok) throw new Error("Translation failed");
+      const {translations} = await response.json();
+      if (!Array.isArray(translations) || translations.length !== texts.length) {
+        throw new Error("Unexpected translation response");
+      }
+      const values = texts.map((text, index) => valid(text, translations[index]) ? translations[index].trim() : text);
+      if (values.every((value, index) => value === texts[index])) retryAfter = Date.now() + 15000;
+      else writeCache(texts, values);
+      return values;
+    } catch (_) {
+      retryAfter = Date.now() + 15000;
+      return texts;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
-  function dictionaryText(table, text) {
-    const normalized = key(text);
-    const entry = Object.entries(table).find(([original]) => key(original) === normalized);
-    return entry && typeof entry[1] === 'string' ? entry[1] : '';
+  async function translate(texts) {
+    const fragments = texts.map(text => typeof text === "string" && text.trim() && !hasChinese(text)
+      ? splitForTranslation(text) : []);
+    const unique = [...new Set(fragments.flat())];
+    if (!unique.length) return texts;
+    const cached = readCache();
+    const missing = unique.filter(text => !cached.has(text) && !inFlight.has(text));
+    if (Date.now() >= retryAfter) {
+      for (let i = 0; i < missing.length; i += maxBatch) {
+        const group = missing.slice(i, i + maxBatch);
+        const request = requestBatch(group);
+        group.forEach((text, index) => {
+          inFlight.set(text, request.then(values => values[index]).finally(() => inFlight.delete(text)));
+        });
+      }
+    }
+    const values = await Promise.all(unique.map(text => cached.get(text)?.zh || inFlight.get(text) || text));
+    const translated = new Map(unique.map((text, index) => [text, values[index]]));
+    return texts.map((text, index) => {
+      const parts = fragments[index];
+      if (!parts.length || parts.some(part => translated.get(part) === part)) return text;
+      const value = parts.map(part => translated.get(part)).join(" ");
+      return faithful(text, value) ? value : text;
+    });
   }
 
   async function localizeSearch(found) {
-    if (!found || found.source !== 'TheMealDB' || !Array.isArray(found.results)) return found;
-    const words = await dictionary(), deadline = Date.now() + 8000;
-    const results = await mapLimit(found.results.slice(0, 12), async row => {
-      if (!row || typeof row.name !== 'string' || !/^\d{1,10}$/.test(String(row.id))) return row;
-      const translated = dictionaryText(words.titles, row.name) || await translate(row.name.slice(0,160), deadline);
-      return {...row, ...(translated ? {name_zh:translated} : {})};
-    });
-    return {...found, results, language:results.every(row => row?.name_zh) ? 'zh-Hant' : results.some(row => row?.name_zh) ? 'partial' : 'original'};
-  }
-
-  function chunks(paragraph) {
-    const result = [];
-    let pending = '';
-    for (const token of paragraph.match(/\S+\s*/g) || []) {
-      if (new TextEncoder().encode(pending + token).length > 480 && pending) { result.push(pending.trim()); pending = ''; }
-      if (new TextEncoder().encode(token).length > 480) { result.push(token.trim()); continue; }
-      pending += token;
-    }
-    if (pending.trim()) result.push(pending.trim());
-    return result;
-  }
-
-  function measure(text, table) {
-    if (typeof text !== 'string') return '';
-    let result = text;
-    for (const [original, zh] of Object.entries(table).sort((a,b) => b[0].length - a[0].length)) {
-      const escaped = original.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      result = result.replace(new RegExp('\\b' + escaped + '\\b', 'gi'), zh);
-    }
-    return result;
+    if (!found || found.source !== "TheMealDB" || !Array.isArray(found.results)) return found;
+    const {titles} = await prepare();
+    const names = await translate(found.results.map(row => row.name_zh || titles.get(normalize(row.name || "")) || row.name));
+    const results = found.results.map((row, index) => hasChinese(names[index]) ? {...row, name_zh:names[index]} : row);
+    const count = results.filter(row => hasChinese(row.name_zh || row.name)).length;
+    return {...found, results, language:count === results.length ? "zh-Hant" : count ? "partial" : "original"};
   }
 
   async function localizeDetail(meal, mealId) {
-    if (!meal || meal.source !== 'TheMealDB' || !/^\d{1,10}$/.test(String(mealId)) || !Array.isArray(meal.ingredients)) return meal;
-    const words = await dictionary(), deadline = Date.now() + 25000;
-    const translatedName = dictionaryText(words.titles, meal.name || '') || await translate(meal.name || '', deadline);
-    let complete = Boolean(translatedName);
-    const ingredients = await mapLimit(meal.ingredients.slice(0,20), async item => {
-      const name = dictionaryText(words.ingredients, item.name || '') || await translate(item.name || '', deadline);
-      if (!name) complete = false;
-      return {...item, name:name || item.name, measure:measure(item.measure || '', words.units)};
+    if (!meal || meal.source !== "TheMealDB" || !/^\d{1,10}$/.test(String(mealId))
+        || !Array.isArray(meal.ingredients)) return meal;
+    const {titles, ingredients, units, unitPattern} = await prepare();
+    const originalSteps = typeof meal.instructions === "string" && meal.instructions.trim()
+      ? meal.instructions.trim().split(/[\r\n]+/).filter(Boolean)
+      : (meal.steps || []).filter(step => typeof step === "string" && step.trim());
+    const inputs = [meal.name_zh || titles.get(normalize(meal.name || "")) || meal.name || "",
+      ...meal.ingredients.map(item => ingredients.get(normalize(item.name || "")) || item.name || ""),
+      ...originalSteps];
+    const [name, ...values] = await translate(inputs);
+    const localizedIngredients = meal.ingredients.map((item, index) => {
+      const measure = item.measure || "";
+      return {...item, name:values[index], measure:unitPattern
+        ? measure.replace(unitPattern, word => units.get(normalize(word)) || word) : measure};
     });
-    const originalSteps = typeof meal.instructions === 'string' && meal.instructions.trim()
-      ? meal.instructions.trim().split(/[\r\n]+/).filter(Boolean) : (meal.steps || []).filter(step => typeof step === 'string');
-    const steps = await mapLimit(originalSteps, async paragraph => {
-      const pieces = chunks(paragraph);
-      const translated = [];
-      for (const piece of pieces) {
-        const zh = await translate(piece, deadline);
-        if (!zh) complete = false;
-        translated.push(zh || piece);
-      }
-      return translated.join(' ');
-    });
-    return {...meal, ...(translatedName ? {name_zh:translatedName} : {}), ingredients_zh:ingredients,
-      steps_zh:steps, instructions_zh:steps.join('\n\n'), language:complete ? 'zh-Hant' : 'partial'};
+    const steps = values.slice(localizedIngredients.length);
+    const complete = hasChinese(name) && localizedIngredients.every(item => hasChinese(item.name)) && steps.every(hasChinese);
+    return {...meal, name_zh:name, ingredients_zh:localizedIngredients, steps_zh:steps,
+      instructions_zh:steps.join("\n\n"), language:complete ? "zh-Hant" : "partial"};
   }
 
   return {prepare, localizeSearch, localizeDetail};

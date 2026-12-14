@@ -22,6 +22,7 @@ class RecipeApiTests(unittest.TestCase):
             "PANTRY_RECIPE_PROVIDER": "themealdb",
             "PANTRY_RECIPE_CACHE": str(Path(directory) / "recipes.sqlite3"),
             "THEMEALDB_KEY": "1",
+            "PANTRY_LLM": "demo",
         }))
         self.stack.enter_context(patch("recipe_api.urlopen", side_effect=AssertionError("real network forbidden")))
         self.clear_memory()
@@ -133,6 +134,36 @@ class RecipeApiTests(unittest.TestCase):
         self.assertEqual(result["error_code"], "unsupported_query")
         self.assertIn("測試用未知食材", result["message"])
         self.assertIn("更換食材", result["message"])
+
+    @patch.dict(os.environ, {"PANTRY_LLM": "azure"})
+    @patch("recipe_api.fetch")
+    @patch("recipe_translation.get_themealdb_ingredients", return_value=["tofu"])
+    @patch("recipe_translation.translate_with_ai", return_value="imaginary ingredient")
+    def test_unlisted_ai_translation_does_not_query_recipe_provider(self, translator, directory, fetch):
+        result = recipe_api.search("測試用未知食材", "themealdb")
+        self.assertEqual(result["error_code"], "unsupported_query")
+        self.assertEqual(result["results"], [])
+        translator.assert_awaited_once()
+        directory.assert_called_once()
+        fetch.assert_not_called()
+
+    @patch.dict(os.environ, {"PANTRY_LLM": "azure"})
+    @patch("recipe_api.fetch", return_value={"meals": None})
+    @patch("recipe_translation.get_themealdb_ingredients", return_value=["dragon fruit"])
+    @patch("recipe_translation.translate_with_ai", return_value="dragon fruit")
+    def test_verified_ai_translation_keeps_the_normal_recipe_search(self, translator, directory, fetch):
+        result = recipe_api.search("測試用陌生食材", "themealdb")
+        self.assertEqual(result["error_code"], "no_results")
+        fetch.assert_any_call("filter", i="dragon_fruit")
+        fetch.assert_any_call("search", s="dragon fruit")
+
+    @patch.dict(os.environ, {"PANTRY_LLM": "azure"})
+    @patch("recipe_api.fetch")
+    @patch("recipe_translation.get_themealdb_ingredients", side_effect=URLError("offline"))
+    def test_failed_ingredient_directory_is_reported_as_unavailable(self, directory, fetch):
+        result = recipe_api.search("測試用未知食材", "themealdb")
+        self.assertEqual(result["error_code"], "translation_failed")
+        fetch.assert_not_called()
 
     @patch("recipe_api.fetch", side_effect=URLError("offline"))
     def test_unavailable_api_offers_encoded_search_link_separately(self, fetch):

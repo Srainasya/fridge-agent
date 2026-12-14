@@ -66,7 +66,7 @@ class DinnerChatAgentTests(unittest.TestCase):
         self.assertEqual(len(tool_replies), 2)
         self.assertEqual(tool_replies[0], tool_replies[1])
         self.assertIn("3 人份", tool_replies[0])
-        self.assertEqual(plan["options"], accepted)
+        self.assertEqual(plan["options"], {**accepted, "recommended_ids": ["private:simple-tofu"]})
         self.assertEqual([dish["id"] for dish in plan["matched"]], ["simple-tofu"])
         self.assertEqual(plan["matched"][0]["needed"], [{"name": "豆腐", "quantity": 450, "unit": "g"}])
         self.assertIn("calculate_current_dinner", plan["trace"][0])
@@ -82,7 +82,7 @@ class DinnerChatAgentTests(unittest.TestCase):
                 plan = self.ask()
                 self.maf.run_plan.assert_awaited_once_with(self.kitchen, self.previous)
                 self.assertNotIn("assistant_reply", plan)
-                self.assertEqual(plan["options"], self.previous)
+                self.assertEqual(plan["options"], {**self.previous, "recommended_ids": ["private:simple-tofu"]})
                 self.assertIn("Workflow", plan["trace"][0])
         self.maf.dinner_agent.assert_not_called()
 
@@ -159,6 +159,6 @@ class DinnerChatAgentTests(unittest.TestCase):
         plan = self.ask("改成四人份")
         expected = {**self.previous, "servings": 4}
         self.server.plan.assert_called_once_with(expected)
-        self.assertEqual(plan["options"], expected)
+        self.assertEqual(plan["options"], {**expected, "recommended_ids": ["private:simple-tofu"]})
         self.maf.provider.assert_not_called()
         self.maf.dinner_agent.assert_not_called()

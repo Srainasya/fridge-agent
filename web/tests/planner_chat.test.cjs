@@ -12,8 +12,13 @@ const traceInitiallyHidden = /\bhidden\b/.test(pageHtml.match(/<details\b[^>]*\b
 const navInitiallyHidden = /\bhidden\b/.test(pageHtml.match(/<nav\b[^>]*\bid="primary-nav"[^>]*>/i)?.[0] || "");
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
-const viewNames = ["fridge", "inventory", "recipes", "calendar"];
+const viewNames = ["fridge", "inventory", "recipes", "weather", "calendar"];
 const defaults = {servings:2, max_buy:1, focus:"", excludes:[]};
+const defaultStaples = [
+  {name:"白飯", quantity:500, unit:"g", stock_quantity:0, needed:500},
+  {name:"雞蛋", quantity:6, unit:"顆", stock_quantity:0, needed:6},
+  {name:"食用油", quantity:500, unit:"mL", stock_quantity:0, needed:500},
+];
 const clone = value => JSON.parse(JSON.stringify(value));
 const plan = (options = defaults, dish = "今日家常菜", id = "current-dish") => ({
   options:clone(options), matched:[{id, name:dish, source:"家庭私房菜", minutes:15,
@@ -22,7 +27,7 @@ const plan = (options = defaults, dish = "今日家常菜", id = "current-dish")
 });
 
 async function harness({deferInitialState = false, withRecipeAgent = false, recipeAgentResult, initialHash = "", previewRows,
-  demo = false, FileReader, session = new Map()} = {}) {
+  demo = false, FileReader, staples = defaultStaples, session = new Map()} = {}) {
   const elements = new Map(), storage = new Map(), requests = [], answers = [];
   const receiptPlans = [];
   const receiptPreviews = [];
@@ -149,6 +154,7 @@ async function harness({deferInitialState = false, withRecipeAgent = false, reci
       if (url === "/api/state") {
         if (initialState) await initialState;
         return response({mode:"fixture", demo, today:"2026-12-03", ingredients:["豆腐", "牛肉", "豬肉"],
+          staples,
           lots:[], history:[], excludes:[]});
       }
       if (url === "/api/calendar/ask") {
@@ -374,7 +380,7 @@ test("a direct calendar link waits for the pantry date and the inventory has one
   assert.match(stock[0], /\baria-label="冰箱食材清單"/);
 });
 
-test("the four visible views start on chat and keep accepted settings, conversation and draft", async () => {
+test("navigation starts on chat and keeps accepted settings, conversation and draft", async () => {
   const h = await harness();
   const tabs = pageHtml.match(/<nav\b[^>]*\bid="view-tabs"[^>]*>([\s\S]*?)<\/nav>/i)?.[1] || "";
   assert.deepEqual([...tabs.matchAll(/<a\b[^>]*\bhref="#([a-z]+)"/g)].map(match => match[1]), viewNames);
@@ -395,7 +401,7 @@ test("the four visible views start on chat and keep accepted settings, conversat
   const cards = h.element("#plans").innerHTML;
   h.element("#ask").value = "再改成四人份";
 
-  for (const view of ["inventory", "recipes", "calendar", "fridge"]) {
+  for (const view of ["inventory", "recipes", "weather", "calendar", "fridge"]) {
     h.navigate(`#${view}`);
     await settle();
     checkView(view);
@@ -479,6 +485,22 @@ test("initial loading stays quiet until an explicit request and later stock refr
   assert.equal(automatic.length, 1);
   assert.deepEqual(automatic[0].body, accepted);
   assert.match(h.element("#plans").innerHTML, /庫存更新後的三人份牛肉/);
+});
+
+test("saved staple thresholds render settings and only show below-minimum restock items", async () => {
+  const h = await harness({staples:[
+    {name:"白飯", quantity:800, unit:"g", stock_quantity:300, needed:500},
+    {name:"雞蛋", quantity:6, unit:"顆", stock_quantity:6, needed:0},
+    {name:"食用油", quantity:500, unit:"mL", stock_quantity:0, needed:500},
+  ]});
+  const banner = h.element("#restock-banner");
+  assert.equal(banner.hidden, false);
+  assert.match(banner.innerHTML, /白飯 還差 500 g/);
+  assert.match(banner.innerHTML, /食用油 還差 500 mL/);
+  assert.doesNotMatch(banner.innerHTML, /雞蛋/);
+  assert.match(h.element("#staple-rows").innerHTML, /白飯/);
+  assert.match(h.element("#staple-rows").innerHTML, /data-staple-quantity/);
+  assert.doesNotMatch(h.element("#staple-rows").innerHTML, /<select|data-remove-staple/);
 });
 
 test("calendar questions keep their own context and show a dated record link", async () => {
@@ -568,10 +590,10 @@ test("dinner chat shows the stock used by each local and public option", async (
   await settle();
   const cards = h.element("#plans").innerHTML;
   assert.match(cards, /會用庫存 米 160 g、香菇 100 g/);
-  assert.match(cards, /鮭魚燉飯[\s\S]*超過補買上限[\s\S]*還需準備 鮭魚 250 g/);
+  assert.match(cards, /鮭魚燉飯[\s\S]*超過補買上限[\s\S]*還需準備 鮭魚 250 克/);
   assert.match(cards, /data-public-dish="52773"/);
   assert.match(h.history(), /「香菇紅蘿蔔炊飯」會用到庫存的 米 160 g、香菇 100 g/);
-  assert.match(h.history(), /「鮭魚燉飯」也用得到 米/);
+  assert.match(h.history(), /公開食譜「鮭魚燉飯」可用庫存 米/);
 });
 
 test("Shift Enter and Chinese IME Enter do not submit accidentally", async () => {

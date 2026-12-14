@@ -41,7 +41,7 @@ class DinnerConversationTests(unittest.TestCase):
             with self.subTest(message=message):
                 options = recognize_options(message)
                 self.assertEqual(options["focus"], "牛肉")
-                self.assertEqual(options["servings"], 2)
+                self.assertEqual(options["servings"], 2 if "兩人" in message else 1)
 
     def test_positive_request_is_not_accidentally_excluded(self):
         for message in ("不要雞蛋，想吃牛肉", "不要雞蛋想吃牛肉", "想吃牛肉，不放雞蛋",

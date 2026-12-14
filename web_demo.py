@@ -33,6 +33,7 @@ from kitchen import (DATA, INGREDIENTS, ROOT, Kitchen, KitchenError, demo_receip
                      plan_menus, plan_options, receipt_hash, recipe_units, rows_from_csv, today_local)
 from public_recipe_plan import plan_public_recipe
 from talk import menu_by_id, recognize_options
+from weather_service import WeatherError, weather_food
 
 PUBLIC = ROOT / "web"
 FILES = {
@@ -41,6 +42,7 @@ FILES = {
     "/app.js": (PUBLIC / "app.js", "text/javascript; charset=utf-8"),
     "/recipe_browser.js": (PUBLIC / "recipe_browser.js", "text/javascript; charset=utf-8"),
     "/recipe_locale.js": (PUBLIC / "recipe_locale.js", "text/javascript; charset=utf-8"),
+    "/food_decider.js": (PUBLIC / "food_decider.js", "text/javascript; charset=utf-8"),
     "/recipe-zh.json": (DATA / "recipe_zh.json", "application/json; charset=utf-8"),
     "/demo-receipt.png": (DATA / "demo_receipt.png", "image/png"),
     "/demo-receipt.csv": (DATA / "demo_receipt.csv", "text/csv; charset=utf-8"),
@@ -127,11 +129,35 @@ class DemoServer(ThreadingHTTPServer):
         return plan
 
     def ask(self, message: str, previous: dict | None, *, history=None, emit=None, memo=None) -> dict:
-        options = recognize_options(message, previous)
-        if self.use_maf and receipt_flow.model_enabled():
+        from talk import prepare_dinner_request, wants_more_recipes
+        previous = previous or {}
+        more = bool(previous and not previous.get("awaiting") and wants_more_recipes(message))
+        if more:
+            options = {**previous, "more_recipes": True}
+            options.pop("recipe_id", None)
+        else:
+            options = prepare_dinner_request(message, previous, self.kitchen.snapshot(), family_recipes(), today_local().isoformat())
+            options.pop("more_recipes", None)
+            if options.get("focus") != previous.get("focus"):
+                options.pop("recommended_ids", None)
+        if more or options.get("awaiting"):
+            plan = self.plan(options)
+        elif self.use_maf and receipt_flow.model_enabled():
             from maf_app import chat_dinner
-            return asyncio.run(chat_dinner(self.kitchen, message, options, history=history, emit=emit, memo=memo))
-        return self.plan(options)
+            plan = asyncio.run(chat_dinner(self.kitchen, message, options, history=history, emit=emit, memo=memo))
+        else:
+            plan = self.plan(options)
+        if more:
+            plan["more_recipes"] = True
+            plan["options"].pop("more_recipes", None)
+        shown = ["private:" + str(menu["id"]) for menu in plan.get("matched", [])]
+        if not plan.get("matched") and plan.get("closest") and plan["options"].get("recipe_source") != "public":
+            shown.append("private:" + str(plan["closest"]["id"]))
+        shown.extend("public:" + str(recipe["id"]) for recipe in plan.get("public_suggestions", []))
+        seen = list(dict.fromkeys([*plan["options"].get("recommended_ids", []), *shown]))[-1000:]
+        if seen:
+            plan["options"]["recommended_ids"] = seen
+        return plan
 
     def ask_calendar(self, request: dict) -> dict:
         message = request.get("message")
@@ -328,8 +354,12 @@ class Handler(BaseHTTPRequestHandler):
             path = urlsplit(self.path).path
             if path == "/api/ask/stream":
                 self.stream_conversation(request)
+            elif path == "/api/weather-food":
+                self.json_response(weather_food(request.get("location"), request.get("category")))
             else:
                 self.handle_action(path, request)
+        except WeatherError as error:
+            self.json_response({"error": str(error)}, error.status)
         except (KitchenError, ValueError, TypeError, AttributeError) as error:
             message = str(error) if isinstance(error, KitchenError) else "資料格式有誤，請重新確認。"
             self.json_response({"error": message}, HTTPStatus.BAD_REQUEST)
@@ -360,18 +390,46 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/stock/delete":
             result = kitchen.delete_lot(request.get("lot_id"), action_id=action_id,
                                         expected_revision=request.get("expected_revision"))
+        elif path == "/api/stock/delete-expired":
+            result = kitchen.delete_expired_lots(request.get("items", []), action_id=action_id)
         elif path == "/api/stock/restore":
             result = kitchen.undo_inventory(request.get("event_id", ""), action_id=action_id)
         elif path == "/api/stock/undo-import":
             result = kitchen.undo_import(request.get("event_id", ""), action_id=action_id)
         elif path == "/api/preferences":
             result = {"excludes": kitchen.save_excludes(request.get("excludes", []))}
+        elif path == "/api/staples":
+            result = {"staples": kitchen.save_staples(request.get("staples", []))}
         elif path == "/api/calendar/dinner":
             result = kitchen.set_calendar_dinner(request.get("day"), request.get("recipe_id"))
         elif path == "/api/cook":
             result = kitchen.cook(request.get("recipe_id"), request.get("options", {}), action_id=action_id)
         elif path == "/api/undo":
             result = kitchen.undo_cook(request.get("event_id", ""), action_id=action_id)
+
+        elif path == "/api/dinner-intent":
+            from talk import classify_dinner_turn
+            message = request.get("message", "")
+            previous = request.get("previous")
+            if not isinstance(message, str) or not 1 <= len(message.strip()) <= 400 or (previous is not None and not isinstance(previous, dict)):
+                raise KitchenError("請確認晚餐訊息及條件。")
+            result = {"new_topic": asyncio.run(classify_dinner_turn(message, previous, request.get("history"), request.get("active_recipe") is True))}
+        elif path == "/api/recipe-translate":
+            from recipe_translation import translate_recipe_batch, translate_recipe_text
+
+            if "texts" in request:
+                texts = request["texts"]
+                if (not isinstance(texts, list) or not 1 <= len(texts) <= 32
+                        or any(not isinstance(text, str) or not text.strip()
+                               or len(text.encode("utf-8", errors="replace")) > 480 for text in texts)):
+                    raise KitchenError("翻譯內容格式有誤")
+                result = {"translations": asyncio.run(translate_recipe_batch(texts))}
+            else:
+                text = request.get("text", "")
+                if not isinstance(text, str) or len(text) > 12000:
+                    raise KitchenError("翻譯內容格式有誤")
+                result = {"translated": asyncio.run(translate_recipe_text(text))}
+
         elif path == "/api/discover":
             selected = request.get("ingredient", "豆腐")
             provider = request.get("provider")

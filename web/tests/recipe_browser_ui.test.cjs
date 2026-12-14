@@ -133,7 +133,7 @@ test("a public recipe offers dinner discussion only after its shortage estimate"
 
   h.element("#calculate-recipe-shortage").listeners.click();
   await settle();
-  assert.match(h.element("#recipe-shortage-results").innerHTML, /125 g/);
+  assert.match(h.element("#recipe-shortage-results").innerHTML, /125 克/);
   assert.equal(h.element("#continue-recipe-chat").hidden, false);
   assert.deepEqual(h.shortageRequests[0].recipe.ingredients[0],
     {name:"Tofu", measure:"300g", label:"豆腐", display_measure:"300 g"});
@@ -142,7 +142,7 @@ test("a public recipe offers dinner discussion only after its shortage estimate"
   h.navigate(h.hash);
   assert.equal(h.hash, "#fridge");
   assert.match(h.element("#plans").innerHTML, /延後完成的豆腐翻譯/);
-  assert.match(h.element("#planner-messages").innerHTML, /125 g/);
+  assert.match(h.element("#planner-messages").innerHTML, /125 克/);
 
   h.element("#ask").value = "那還要多少？";
   h.element("#ask-form").listeners.submit({preventDefault() {}});
@@ -237,7 +237,29 @@ test("a late recipe translation cannot replace a newer ingredient's localized re
   assert.doesNotMatch(h.element("#discover-results").innerHTML, /延後完成的牛肉翻譯/);
 });
 
-test("a delayed detail translation cannot open a recipe after the ingredient changes", async () => {
+test("public recipe details and shortage controls are available while translating", async () => {
+  const h = harness({locale:true, deferDetailLocale:true});
+  await settle();
+  h.submit("豆腐");
+  await settle();
+  h.chooseRecipe("52773");
+  await settle();
+  assert.equal(h.localeDetailPending(), true);
+  assert.equal(Boolean(h.element("#dialog").open), true);
+  assert.match(h.element("#dialog-body").innerHTML, /正在翻譯，先顯示原文/);
+  assert.match(h.element("#dialog-body").innerHTML, /試算缺少的食材/);
+  const calculate = h.element("#calculate-recipe-shortage").listeners.click;
+  h.releaseDetailLocale();
+  await settle();
+  assert.equal(h.element("#dialog-title").textContent, "延後完成的豆腐翻譯");
+  assert.match(h.element("#public-recipe-copy").innerHTML, /繁體中文做法/);
+  assert.equal(h.element("#calculate-recipe-shortage").listeners.click, calculate);
+  calculate();
+  await settle();
+  assert.match(h.element("#recipe-shortage-results").innerHTML, /125 克/);
+});
+
+test("a delayed detail translation cannot reopen a closed recipe after the ingredient changes", async () => {
   const h = harness({locale:true, deferDetailLocale:true});
   await settle();
   h.submit("豆腐");
@@ -245,6 +267,8 @@ test("a delayed detail translation cannot open a recipe after the ingredient cha
   h.element("#discover-results").listeners.click({target:{closest:() => ({dataset:{meal:"52773"}})}});
   await settle();
   assert.equal(h.localeDetailPending(), true);
+  assert.equal(Boolean(h.element("#dialog").open), true);
+  vm.runInContext("closeDialog()", h.context);
   h.element("#external-ingredient").value = "牛肉";
   h.element("#external-ingredient").listeners.input();
   h.releaseDetailLocale();
@@ -337,5 +361,5 @@ test("family recipe details can return to the catalog or plan only that recipe",
   assert.equal(h.element("#dialog").open, false);
   assert.equal(h.hash, "#fridge");
   assert.deepEqual(requests, [["用目前庫存試算「家常豆腐」", {servings:4, max_buy:2, focus:"", excludes:["蛋"],
-    recipe_id:"fixture-tofu"}, "/api/plan"]]);
+    recipe_source:"private", recipe_id:"fixture-tofu"}, "/api/plan"]]);
 });
